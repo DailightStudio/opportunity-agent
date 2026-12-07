@@ -111,21 +111,22 @@ events/replay.jsonl ──► runner.py (이벤트마다)
 ## 실행 기록 (`records/`)
 
 `bash scripts/make_records.sh` 로 전부 다시 만든다(deepseek 기본, `OPENROUTER_API_KEY` 필요, 약 $0.1·5분). 대화형 입력은 stdin 으로 흘려 넣어서 터미널 없이 재현된다.
-스크립트는 임시 폴더(`.scratch/rec/out`)에 만든 뒤 마지막에 `records/` 로 옮기고 `SHA256SUMS` 를 다시 만든다. 03·05·06 은 기대한 결과(`act_rejected`·`act_submitted`)가 안 나오면(모델이 act 만 하고 제출을 안 부르는 경우) 최대 `TRIES`(기본 3)번 다시 돌고, 그래도 안 되면 `records/` 를 건드리지 않고 비정상 종료한다. 01·02 는 이벤트가 예외로 끝나면 같은 방식으로 다시 돈다. 스크립트가 만드는 파일만 교체하고 `records/` 의 다른 파일은 지우지 않는다.
+스크립트는 임시 폴더(`.scratch/rec/out`)에 만든 뒤 마지막에 `records/` 로 옮기고 `SHA256SUMS` 를 다시 만든다. 03·05·06 은 기대한 결과(`act_rejected`·`act_submitted`)가 안 나오면(모델이 act 만 하고 제출을 안 부르는 경우) 최대 `TRIES`(기본 3)번 다시 돌고, 그래도 안 되면 `records/` 를 건드리지 않고 비정상 종료한다. 01·02 는 이벤트가 예외로 끝나거나 act 가 제출 없이 끝나(`act_no_submit`) 면 같은 방식으로 다시 돈다. 03~06 은 기록에 `error` 키가 있어도 기대와 다른 것으로 본다. `SHA256SUMS` 는 임시 폴더에서 6개 기록 id 를 명시해 만들고(`*.local.jsonl` 은 해시하지 않는다) 검증한 뒤에야 `records/` 로 옮긴다. 스크립트가 만드는 파일만 교체하고 `records/` 의 다른 파일은 지우지 않는다.
 `records/` 는 `.gitattributes` 로 줄바꿈을 바꾸지 않게 해 둬서 아래 해시가 어느 OS 에서도 같다 (`cd records && sha256sum -c SHA256SUMS`).
 
 | 파일 | 내용 | 보여주는 것 | SHA-256 (앞 16자) |
 |---|---|---|---|
-| `01-owner-full.jsonl` | 프로필 A 전체 16건, `--auto-approve y`(승인은 `approval.by: "auto"`, 사람이 누른 게 아님; evt-03 은 act 라고만 하고 제출 없이 끝나 `act_no_submit`) | act·silent(중복·이미 지원·전에 거절·학생 전용·지역)·hold(현장·참가비·"청년")·정정 | `4fd92664ddafb567` |
-| `02-profile_b-full.jsonl` | 프로필 B 전체 16건, `--auto-approve y`(`by: "auto"`) | 같은 공고가 다른 결정으로 | `ddc12e84fbc1d212` |
-| `03-reject.jsonl` | evt-02 한 건, 승인 프롬프트에 `n` + 사유를 stdin 으로 입력(`by: "owner"`, 대본 입력이라 실제 사람 클릭은 아님) | 승인 거절: `act_rejected`, 사유가 history 에 저장 | `6160d882c3888ca9` |
-| `04-reject-replay.jsonl` | 같은 evt-02 를 `--keep-history` 로 다시 | `silent`, `rejected_before: 이번 달은 박람회 출품 안 함` (에이전트 호출 없음) | `cecc3aa666ac46da` |
-| `05-approve.jsonl` | evt-03 한 건, 프롬프트에 `y`(`by: "owner"`) | 승인: `act_submitted`. 산출물은 `05-approve-files/`(draft·checklist·.ics·outbox) | `8e815f30c69a7ba1` |
-| `06-correction.jsonl` | evt-03 승인(`--auto-approve y`) 뒤 evt-15(마감 12/28 연장 정정) | 이미 지원한 공고의 정정이 silent 가 아니라 재판단되어 정정 제출 | `b55b497c77b28d59` |
+| `01-owner-full.jsonl` | 프로필 A 전체 16건, `--auto-approve y`(승인은 `approval.by: "auto"`, 사람이 누른 게 아님; act 6건 모두 제출까지 가 `act_no_submit` 없음) | act·silent(중복·이미 지원·전에 거절·학생 전용·지역)·hold(현장·참가비·"청년")·정정 | `2bcd81d13b3b9d7a` |
+| `02-profile_b-full.jsonl` | 프로필 B 전체 16건, `--auto-approve y`(`by: "auto"`) | 같은 공고가 다른 결정으로 | `1aa1588386f9a3cc` |
+| `03-reject.jsonl` | evt-02 한 건, 승인 프롬프트에 `n` + 사유를 stdin 으로 입력(`by: "owner"`, 대본 입력이라 실제 사람 클릭은 아님) | 승인 거절: `act_rejected`, 사유가 history 에 저장 | `5a1ae96de63741da` |
+| `04-reject-replay.jsonl` | 같은 evt-02 를 `--keep-history` 로 다시 | `silent`, `rejected_before: 이번 달은 박람회 출품 안 함` (에이전트 호출 없음) | `bc626d692e457943` |
+| `05-approve.jsonl` | evt-03 한 건, 프롬프트에 `y`(`by: "owner"`) | 승인: `act_submitted`. 산출물은 `05-approve-files/`(draft·checklist·.ics·outbox) | `ad45fc344c720e12` |
+| `06-correction.jsonl` | evt-03 승인(`--auto-approve y`) 뒤 evt-15(마감 12/28 연장 정정) | 이미 지원한 공고의 정정이 silent 가 아니라 재판단되어 정정 제출 | `d7c851e58c0b477a` |
 
 기록 한 줄(항상 있는 키): `{run_id, event_id, notice_id, type, profile, gate{verdict, reason, eligibility}, tool_calls[이름·인자·출력], verdict{decision, reason, evidence, hold_question}, guard_override, approval, submitted, final_action, hold_reason, reason, files_written, model, ts}`.
 
-- `approval`: 승인 요청이 없었으면 `null`. 있으면 `{type: approve|reject, message?, by: auto|owner}`(한 이벤트에 요청이 여러 번이면 배열). `by: auto` 는 `--auto-approve` 와 runner 가 대신 거절한 경우(중복 제출·잘못된 notice_id·guard), `owner` 는 프롬프트에 답한 경우다. `message` 는 거절일 때만 있다. history 에 남는 거절 사유는 `--auto-approve n` 이면 `자동 거절(auto)` 이다.
+- `approval`: 승인 요청이 없었으면 `null`. 있으면 `{type: approve|reject, message?, by: auto|owner}`(한 이벤트에 요청이 여러 번이면 배열). `by: auto` 는 `--auto-approve` 와 runner 가 대신 거절한 경우(중복 제출·잘못된 notice_id·guard), `owner` 는 프롬프트에 답한 경우다. `message` 는 거절일 때만 있다. `history.rejected` 에 남는 건 `by: owner` 의 거절뿐이다(`--auto-approve n` 은 기록만 하고 기억하지 않는다).
+- `.ics` 산출물: 백엔드(`SerialBackend`)가 write·edit 뒤에 한 곳에서 CRLF 줄바꿈, 75옥텟 접기, VEVENT 마다 `UID`(파일 경로 해시)·`DTSTAMP`(실행의 `--today` 날짜)를 맞춘다. 시계를 안 읽어서 기록이 재현된다.
 - `reason`: 게이트가 거른 silent 는 게이트 사유, 그 외에는 `verdict.reason`(guard 가 뒤집었으면 guard 사유).
 - 게이트에서 끝난 silent 는 에이전트가 안 돌아서 `model`·`tool_calls`·`verdict`·`files_written` 이 `null` 이고 `usage` 키가 없다. `usage{input_tokens, output_tokens}` 는 에이전트가 돈 이벤트에만 있다.
 - 조건부 키: `verdict_mismatch`(승인된 제출이 나간 뒤 verdict 가 act 가 아닐 때), `error`(이벤트가 예외로 끝남. `final_action` 은 `error`, 이미 제출이 나갔다면 `act_submitted`).
@@ -133,7 +134,7 @@ events/replay.jsonl ──► runner.py (이벤트마다)
 ## 기존 자산 vs 새로 만든 것
 
 - 가져온 것: 저자의 비공개 공모전 스캐너에서 중복 판정(`oppagent/vendor/dedupe.py`)과 자격 정규식 일부(`oppagent/vendor/rules.py`)를 복사해 중립 문서로 정리했다.
-- 새로 만든 것: 나이·현장·프로필 기반 지역 판정(`eligibility.py`), 이력(`history.py`), 게이트(`gate.py`), Deep Agent 연결·도구·프롬프트·승인(`agent.py`), 인용 검사(`cite.py`), 추적(`trace.py`), runner, 평가(`eval/score.py`), fixture·라벨, 테스트 61개.
+- 새로 만든 것: 나이·현장·프로필 기반 지역 판정(`eligibility.py`), 이력(`history.py`), 게이트(`gate.py`), Deep Agent 연결·도구·프롬프트·승인(`agent.py`), 인용 검사(`cite.py`), 추적(`trace.py`), runner, 평가(`eval/score.py`), fixture·라벨, 테스트 64 passed, 1 skipped(live).
 
 ## 선택: LangSmith
 
