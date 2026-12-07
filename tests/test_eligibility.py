@@ -212,7 +212,7 @@ def test_review_g1_to_g8_repros():
     n_g2 = n("L1: 참가자격: 누구나\nL2: 만 14세 미만은 학부모 확인서 제출")
     assert eligibility.check(n_g2, prof_a, today=TODAY)["status"] == "eligible"
     n_g2b = n("L1: 청년 부문: 만 19~39세")
-    assert eligibility.check(n_g2b, dict(prof_a, age=45), today=TODAY)["status"] in ("ineligible", "unclear")
+    assert eligibility.check(n_g2b, dict(prof_a, age=45), today=TODAY)["status"] == "ineligible"
 
     # G3: 신청/제출처 location is not an eligibility line
     n_g3 = n("L1: 전국 누구나 참가 가능\nL2: 신청서 제출처: 서울 소재 OO센터 방문 또는 이메일")
@@ -240,6 +240,43 @@ def test_review_g1_to_g8_repros():
     assert res["status"] == "eligible"
 
 
+def test_review_h1_to_h5_repros():
+    prof_a = _load_profile("profile")     # age 35, 서울
+    prof_b = _load_profile("profile_b")   # age 28, 부산
+
+    def n(desc, target="", title="AI 공모전"):
+        return {"id": "h", "title": title, "target": target, "desc": desc}
+
+    # H1: 소재 with an escape hatch or exclusion is not a hard requirement
+    for line in (
+        "참가자격: 서울 소재 대학 재학생 또는 일반인",
+        "참가자격: 서울 소재 기업 또는 전국 개인 개발자",
+        "참가자격: 전국 기업 (단, 서울 소재 기업 제외)",
+    ):
+        res = eligibility.check(n(f"L1: {line}"), prof_b, today=TODAY)
+        assert res["status"] != "ineligible", line
+
+    # H2: track label without colon
+    n_h2 = n("L1: 참가자격: 청년부 만 19~39세\nL2: 참가자격: 일반부 만 40세 이상")
+    assert eligibility.check(n_h2, prof_a, today=TODAY)["status"] == "eligible"
+
+    # H3: award line "대상: 1팀, 상금 ..." is not an eligibility line
+    n_h3 = n("L1: 참가자격: 누구나\nL2: 대상: 1팀, 상금 300만원 (청소년 트랙은 만 18세 이하)")
+    assert eligibility.check(n_h3, prof_a, today=TODAY)["status"] == "eligible"
+
+    # H4: "지역: ..." with colon is free text; colon-less "지역 <시도>" stays a hard region
+    n_h4 = n("L1: 지역: 서울 강남구 일대 (행사 장소)\nL2: 참가자격: 대학생 및 일반")
+    assert eligibility.check(n_h4, prof_b, today=TODAY)["status"] != "ineligible"
+    n_h4_field = n("L1: 지역 서울특별시 접수기간 2026-12-01 ~ 2027-01-03")
+    assert eligibility.check(n_h4_field, prof_b, today=TODAY)["status"] == "ineligible"
+    assert eligibility.check(_load_notice("ks-177241"), prof_a, today=TODAY)["status"] == "ineligible"
+
+    # H5: an open eligibility line beats a student-only title/target
+    for kw in ({"title": "대학생 AI 해커톤"}, {"target": "대학생"}):
+        res = eligibility.check(n("L1: 참가자격: 대학생 및 일반인 누구나", **kw), prof_a, today=TODAY)
+        assert res["status"] != "ineligible", kw
+
+
 if __name__ == "__main__":
     test_age_patterns_and_profile_flip()
     test_age_unclear_youth_without_numbers()
@@ -247,4 +284,5 @@ if __name__ == "__main__":
     test_student_onsite_and_fee_checks()
     test_review_f1_to_f6_repros()
     test_review_g1_to_g8_repros()
+    test_review_h1_to_h5_repros()
     print("test_eligibility: all passed")

@@ -47,9 +47,9 @@ _SOJAE_SEP = r"(?:\s*(?:[·•ㆍ,/]|및|또는|혹은|와|과)\s*)"
 _SOJAE_RE = re.compile(
     rf"(?P<locs>(?:{_SIDO_ALT})(?:{_SOJAE_SEP}(?:{_SIDO_ALT}))*)\s*소재"
 )
-# Structured source field "지역 부산광역시" at line start (venue words excluded).
+# Structured source field "지역 부산광역시" (colon-less) is a hard region; "지역: ..." (colon) is free text -> unclear.
 _REGION_LABEL_RE = re.compile(
-    rf"^(?:[•▶■○◆□\-*]\s*)?지역\s*[:：]?\s*(?P<loc>{_SIDO_ALT})(?!\s*(?:코엑스|킨텍스|벡스코|컨벤션|전시장|강당|홀))"
+    rf"^(?:[•▶■○◆□\-*]\s*)?지역(?P<colon>\s*[:：])?\s*(?P<loc>{_SIDO_ALT})(?!\s*(?:코엑스|킨텍스|벡스코|컨벤션|전시장|강당|홀))"
 )
 _REGION_CITIZEN_RE = re.compile(
     rf"(?P<locs>(?:{_SIDO_ALT})(?:{_SOJAE_SEP}(?:{_SIDO_ALT}))*)(?:시민|도민|\s*(?:내\s*)?거주)"
@@ -62,12 +62,14 @@ _ELIG_LABEL_RE = re.compile(
     r"|자격(?:\s*(?:요건|기준))?"
     r"|(?:참가|지원|응모|신청)\s*대상"
     r"|대상\s*연령"
-    r"|대상(?!\s*(?:\(|(?:\d+\s*(?:팀|명|인|작|점|건|개|원|만\s*원))|상금|훈격|수상))"
+    r"|대상(?!\s*[:：]?\s*(?:\(|(?:\d+\s*(?:팀|명|인|작|점|건|개|원|만\s*원))|상금|훈격|수상))"
     r")\s*(?:[:：]|(?=\s|$))"
 )
 # "청년부: 만 19~39세" style track lines count as eligibility lines for age only.
 _TRACK_LABEL_RE = re.compile(r"^(?:[•▶■○◆□\-*]\s*)?[^\n:：/]{1,20}?(?:부|부문|리그|트랙)\s*[:：]")
-_TRACK_ANY_RE = re.compile(r"(?:부|부문|리그|트랙)\s*[:：]")
+_TRACK_ANY_RE = re.compile(r"(?:부|부문|리그|트랙)(?=\s|[:：(])")
+# 소재 line with an escape hatch (또는 일반인/전국/개인) or an exclusion is not a hard requirement.
+_REGION_HEDGE_RE = re.compile(r"(?:또는|혹은|및|이나|거나)\s*[^,;]*?(?:일반인|누구나|전국|개인)|제외")
 _BONUS_PAREN_RE = re.compile(r"\([^)]*(?:가점|우대|우선\s*(?:선발|지원|혜택))(?!\s*없음)[^)]*\)")
 _BONUS_CLAUSE_RE = re.compile(r"(?:가점|우대|우선\s*(?:선발|지원|혜택))(?!\s*없음)")
 
@@ -166,10 +168,16 @@ def check_region(notice: dict, profile: dict) -> list[dict]:
     for line_no, text, kind, elig in sources:
         if kind == "desc":
             for m in _REGION_LABEL_RE.finditer(text):
-                matched_tokens.append((line_no, text, m.group("loc")))
+                if m.group("colon"):
+                    unclear_hits.append((line_no, text))
+                else:
+                    matched_tokens.append((line_no, text, m.group("loc")))
         if not elig:
             continue
         ctext = _strip_bonus(text)
+        if _REGION_HEDGE_RE.search(ctext) and (_SOJAE_RE.search(ctext) or _REGION_CITIZEN_RE.search(ctext)):
+            unclear_hits.append((line_no, text))
+            continue
         for m in _SOJAE_RE.finditer(ctext):
             for loc in re.findall(_SIDO_ALT, m.group("locs")):
                 matched_tokens.append((line_no, text, loc))
@@ -314,6 +322,18 @@ def _check_age(notice: dict, profile: dict, ref_year: int) -> list[dict]:
 def _check_student(notice: dict, profile: dict) -> list[dict]:
     if profile.get("student") or not rules._student_only(notice):
         return []
+    # An eligibility line that opens the door (일반인/누구나/...) overrides a student-only title/target.
+    for line_no, text, kind in _iter_sources_with_kind(notice):
+        if kind == "desc" and _is_elig_line(text, kind) and "불가" not in text and (
+            rules.OPEN.search(text) or "일반인" in text
+        ):
+            return [{
+                "rule": "student",
+                "line_no": line_no,
+                "quote": text,
+                "verdict": "unclear",
+                "reason": "student_unclear",
+            }]
     for line_no, text in _iter_sources(notice):
         if rules.STUDENT.search(text) or rules.STUDENT_TITLE.search(text) or "일반인 참여 불가" in text:
             return [{
