@@ -13,8 +13,9 @@ from typing import Literal, Optional
 
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
-from langchain.agents.structured_output import ToolStrategy
+from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
 from langchain_core.messages import HumanMessage
+from langgraph.errors import GraphRecursionError
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel, Field
@@ -25,6 +26,7 @@ from oppagent.trace import TraceHandler
 ROOT = Path(__file__).resolve().parent.parent
 # Chosen from the live OpenRouter /models list: lists `tools` + `structured_outputs`, ~$0.09/$0.18 per 1M tokens.
 DEFAULT_MODEL = {"openrouter": "deepseek/deepseek-v4-flash", "deepseek": "deepseek-chat"}
+MAX_REPEATS = 2  # a 3rd identical read call aborts the attempt (the loop is an attractor; the nudge on the 2nd rarely breaks it)
 BASE_URL = {"openrouter": "https://openrouter.ai/api/v1", "deepseek": "https://api.deepseek.com"}
 KEY_VAR = {"openrouter": "OPENROUTER_API_KEY", "deepseek": "DEEPSEEK_API_KEY"}
 
@@ -48,7 +50,7 @@ b. write_file 로 /out/<event_id>/checklist.md : 제출 서류와 일정 항목�
 c. write_file 로 /out/<event_id>/event.ics : 공고에 적힌 '알림일' 하루짜리 종일 일정(VEVENT, DTSTART;VALUE=DATE).
 d. submit_registration(notice_id, summary) 를 한 번만 호출한다. 거절되면 다시 부르지 말고 마무리한다(decision 은 act 그대로).
 
-끝내는 방법은 하나다: 마지막에 반드시 Verdict 도구를 호출한다(텍스트 답이나 다른 도구가 아니다). hold 와 silent 는 파일을 쓰지 않고 정보 조회(check_eligibility, lookup_history)를 마치는 즉시 Verdict 도구를 호출한다. 파일 목록(ls)을 뒤지지 않는다.
+끝내는 방법은 하나다: 마지막에 반드시 Verdict 를 낸다(Verdict 도구가 있으면 그 도구를 호출하고, 없으면 스키마대로 최종 답을 낸다. 다른 도구를 또 부르는 것은 끝내기가 아니다). hold 와 silent 는 파일을 쓰지 않고 정보 조회(check_eligibility, lookup_history)를 마치는 즉시 Verdict 를 낸다. 파일 목록(ls)을 뒤지지 않는다.
 Verdict 의 evidence 에는 draft·checklist 에서 인용한 [L<n>] 줄 전부와 결정 근거 줄을 넣고, quote 는 그 줄에 실제로 있는 문구를 그대로 옮긴다. 근거 없는 사실은 쓰지 않는다."""
 
 
@@ -66,6 +68,10 @@ class SerialBackend(FilesystemBackend):
             return super().edit(*a, **kw)
 
 
+class LoopDetected(RuntimeError):
+    """The model called the same read tool again and again instead of deciding."""
+
+
 class Evidence(BaseModel):
     line: int = Field(description="L<n> number in the notice; 0 = title/target")
     quote: str = Field(description="exact phrase copied from that line")
@@ -76,6 +82,13 @@ class Verdict(BaseModel):
     reason: str
     evidence: list[Evidence] = []
     hold_question: Optional[str] = None
+
+
+def response_format(model):
+    """ToolStrategy forces tool_choice="any" every turn, which Claude models reject (400 on OpenRouter), so Claude uses the
+    provider's native JSON schema. OPP_STRUCTURED=tool|provider overrides."""
+    mode = os.getenv("OPP_STRUCTURED") or ("provider" if str(getattr(model, "model_name", "")).startswith("anthropic/") else "tool")
+    return ProviderStrategy(Verdict) if mode == "provider" else ToolStrategy(Verdict)
 
 
 def make_model():
@@ -128,7 +141,7 @@ class AgentSession:
             system_prompt=PROMPT,
             backend=SerialBackend(root_dir=self.workspace, virtual_mode=True),
             interrupt_on={"submit_registration": {"allowed_decisions": ["approve", "reject"]}},
-            response_format=ToolStrategy(Verdict),
+            response_format=response_format(self.model),
             checkpointer=InMemorySaver(),
         )
 
@@ -138,7 +151,9 @@ class AgentSession:
         self._calls[(name, arg)] = self._calls.get((name, arg), 0) + 1
         if self._calls[(name, arg)] == 1:
             return out
-        return json.dumps({"repeat": True, "note": "같은 호출을 이미 했고 결과는 그대로다. 더 부르지 말고 지금 결정해 Verdict 도구를 호출한다.",
+        if self._calls[(name, arg)] > MAX_REPEATS:
+            raise LoopDetected(f"{name}({arg}) called {self._calls[(name, arg)]} times")
+        return json.dumps({"repeat": True, "note": "같은 호출을 이미 했고 결과는 그대로다. 더 부르지 말고 지금 결정해 Verdict 를 낸다.",
                            "result": json.loads(out)}, ensure_ascii=False)
 
     # tools are closures so the model only sees (query) / (notice_id) / (notice_id, summary)
@@ -195,13 +210,23 @@ class AgentSession:
         inbox.mkdir(exist_ok=True)
         eid = event["event_id"]
         (inbox / f"{eid}.md").write_text(_inbox_md(event, notice, self.today), encoding="utf-8")
-        self._n += 1
-        self.threads[eid] = f"{self.run_id}:{eid}:{self._n}"
-        self.handlers[eid], self.pending[eid], self.approvals[eid] = TraceHandler(), 0, None
-        self._calls = {}
         msg = (f"event_id={eid} notice_id={notice['id']}\n"
                f"공고: /inbox/{eid}.md, 출력 폴더: /out/{eid}/ (notice_id 가 아니라 event_id 로 쓴다). 판단하라.")
-        return self._run(eid, {"messages": [HumanMessage(msg)]})
+        failed = None
+        for attempt in (1, 2):  # a looping attempt is aborted and retried once on a fresh thread; its calls stay in the trace
+            self._n += 1
+            self.threads[eid] = f"{self.run_id}:{eid}:{self._n}"
+            h = self.handlers[eid] = TraceHandler()
+            self.pending[eid], self.approvals[eid], self._calls = 0, None, {}
+            if failed:
+                h.tool_calls = failed.tool_calls + [{"name": "_loop_retry", "args": {}, "output": "aborted a looping attempt"}]
+                h.usage = dict(failed.usage)
+            try:
+                return self._run(eid, {"messages": [HumanMessage(msg)]})
+            except (LoopDetected, GraphRecursionError):
+                if attempt == 2:
+                    raise
+                failed = h
 
     def resume(self, event_id: str, decision: str | list[dict], message: str | None = None) -> dict:
         """Resume an interrupted run. `decision` is "approve"|"reject" applied to every pending request, or one

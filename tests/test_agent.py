@@ -122,6 +122,35 @@ def test_repeated_read_call_gets_a_decide_now_nudge():
         assert "repeat" not in json.loads(lk("other"))
 
 
+def test_looping_attempt_is_aborted_and_retried_once():
+    chk = [("check_eligibility", {"notice_id": NID})]
+    silent = {"decision": "silent", "reason": "x", "evidence": []}
+    with tempfile.TemporaryDirectory() as tmp:
+        s = _session([chk, chk, chk, [("Verdict", silent)]], tmp)  # 3rd identical call -> LoopDetected -> fresh thread
+        r = s.start({"event_id": "evt-01", "type": "new", "notice_id": NID})
+        assert r["verdict"]["decision"] == "silent"
+        assert [c["name"] for c in r["tool_calls"]] == ["check_eligibility"] * 3 + ["_loop_retry"]
+        assert len({t for t in s.threads.values()}) == 1 and s._n == 2
+    with tempfile.TemporaryDirectory() as tmp:
+        s = _session([chk] * 6, tmp)  # loops again on the retry -> raises
+        try:
+            s.start({"event_id": "evt-01", "type": "new", "notice_id": NID})
+            raise AssertionError("expected LoopDetected")
+        except Exception as e:
+            assert type(e).__name__ == "LoopDetected", e
+
+
+def test_claude_models_use_native_structured_output():
+    from oppagent.agent import response_format
+    from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
+
+    class M:
+        model_name = "anthropic/claude-sonnet-5.5"
+    assert isinstance(response_format(M()), ProviderStrategy)
+    M.model_name = "deepseek/deepseek-v4-flash"
+    assert isinstance(response_format(M()), ToolStrategy)
+
+
 def test_two_parallel_submits_get_one_decision_each():
     two = [ACT[0], ACT[1], ACT[2],
            [("submit_registration", {"notice_id": NID, "summary": "a"}), ("submit_registration", {"notice_id": NID, "summary": "b"})],
