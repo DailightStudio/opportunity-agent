@@ -19,6 +19,7 @@ from oppagent.trace import write_record
 ROOT = Path(__file__).resolve().parent.parent
 MAX_RESUMES = 3  # the prompt asks for one submit; this only stops a model that keeps retrying a rejected one
 DEFAULT_REJECT = "사용자 거절"
+AUTO_REJECT = "자동 거절(auto)"  # --auto-approve n: no human decided, so history must not read like an owner's reason
 
 
 def guard(decision: str, gate_res: dict, tool_calls: list[dict] | None = None, nid: str | None = None) -> str | None:
@@ -50,7 +51,10 @@ def cli_approve(event: dict, action: dict, out_dir: Path) -> tuple[str, str | No
 
 
 def auto_approve(answer: str) -> Callable:
-    return lambda event, action, out_dir: ("approve", None) if answer == "y" else ("reject", DEFAULT_REJECT)
+    def decide(event, action, out_dir):
+        return ("approve", None) if answer == "y" else ("reject", AUTO_REJECT)
+    decide.by = "auto"  # recorded as approval.by; callbacks without `by` (cli_approve) are the owner
+    return decide
 
 
 def load_events(path: str | Path) -> list[dict]:
@@ -80,7 +84,7 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
         rec = {"run_id": run_id, "event_id": ev["event_id"], "profile": profile_name, "notice_id": ev.get("notice_id"),
                "type": ev.get("type"), "guard_override": None, "approval": None, "hold_reason": None, "submitted": False}
         n0 = len(getattr(sess, "submitted", ()))
-        ds: list[dict] = []  # one decision per pending request, across resumes
+        ds: list[dict] = []  # one decision per pending request, across resumes, each with who decided (by: auto|owner)
         owner_ds: list[dict] = []  # the subset the owner (approve callback) made, not auto-rejects
         try:
             nid = ev["notice_id"]
@@ -103,6 +107,7 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                     rec["guard_override"] = rec["guard_override"] or guard_reason
                     new, approved_now = [], False
                     for action in r["interrupt"]:
+                        by = "auto"  # the runner's own rejections; only the approve callback can be the owner
                         if guard_reason:
                             decision, reason = "reject", guard_reason
                         elif (action["args"] or {}).get("notice_id") != nid:
@@ -111,11 +116,12 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                             decision, reason = "reject", "이미 제출됨"
                         else:
                             decision, reason = approve(ev, action, agent_dir / "out" / ev["event_id"])
+                            by = getattr(approve, "by", "owner")
                             approved_now = approved_now or decision == "approve"
                             owner_ds.append({"type": decision})
                             owner_ds[-1].update({"message": reason} if decision == "reject" else {})
                         new.append({"type": decision, **({"message": reason} if decision == "reject" else {})})
-                    ds += new
+                        ds.append({**new[-1], "by": by})
                     try:
                         r = sess.resume(ev["event_id"], new)
                     finally:  # the outbox write happens inside resume, before the verdict: record it even if resume raises

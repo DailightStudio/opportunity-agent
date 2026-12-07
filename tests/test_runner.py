@@ -63,9 +63,9 @@ def test_reject_is_remembered_and_replay_is_silent():
     with tempfile.TemporaryDirectory() as tmp:
         ev = [e for e in EVENTS if e["event_id"] == "evt-01"]
         recs, hist, stub = _run(tmp, ev, runner.auto_approve("n"))
-        assert recs[0]["final_action"] == "act_rejected" and recs[0]["approval"] == {"type": "reject", "message": "사용자 거절"}
-        assert hist["rejected"][-1]["id"] == "lk-369171" and hist["rejected"][-1]["reason"] == "사용자 거절"
-        assert stub.resumed == [("evt-01", [{"type": "reject", "message": "사용자 거절"}], None)]
+        assert recs[0]["final_action"] == "act_rejected" and recs[0]["approval"] == {"type": "reject", "message": "자동 거절(auto)", "by": "auto"}
+        assert hist["rejected"][-1]["id"] == "lk-369171" and hist["rejected"][-1]["reason"] == "자동 거절(auto)"
+        assert stub.resumed == [("evt-01", [{"type": "reject", "message": "자동 거절(auto)"}], None)]  # `by` is not sent to the graph
         recs, _, stub2 = _run(tmp, ev, runner.auto_approve("y"), keep=True)  # saved history reloaded
         assert recs[0]["final_action"] == "silent" and recs[0]["reason"].startswith("rejected_before")
         assert stub2.started == []
@@ -115,7 +115,7 @@ def test_auto_approve_writes_outbox_with_real_session():
         ev = [e for e in EVENTS if e["event_id"] == "evt-01"]
         recs, hist, _ = _run(tmp, ev, runner.auto_approve("y"), make=make)
         r = recs[0]
-        assert r["final_action"] == "act_submitted" and r["approval"] == {"type": "approve"} and hist["applied"][-1] == "lk-369171"
+        assert r["final_action"] == "act_submitted" and r["approval"] == {"type": "approve", "by": "auto"} and hist["applied"][-1] == "lk-369171"
         assert json.loads((Path(tmp) / "outbox" / "lk-369171.json").read_text(encoding="utf-8"))["notice_id"] == "lk-369171"
         assert r["files_written"] == ["out/evt-01/draft.md"]
         assert {"check_eligibility", "lookup_history", "submit_registration"} <= {c["name"] for c in r["tool_calls"]}
@@ -144,7 +144,7 @@ def test_submit_then_error_is_still_recorded_as_applied():
         recs, hist, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"), make=_scripted(loop))
         r = recs[0]
         assert "GraphRecursionError" in r["error"] and r["submitted"] is True and r["final_action"] == "act_submitted"
-        assert r["approval"] == {"type": "approve"} and r["tool_calls"], r
+        assert r["approval"] == {"type": "approve", "by": "auto"} and r["tool_calls"], r
         assert "lk-369171" in hist["applied"] and _outbox(tmp) == ["lk-369171.json"]
         recs2, _, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"), keep=True, make=_scripted(ACT))
         assert recs2[0]["final_action"] == "silent" and recs2[0]["reason"] == "already_applied"  # not re-submitted
@@ -214,6 +214,16 @@ def test_ineligible_check_on_another_notice_does_not_silence_act():
     with tempfile.TemporaryDirectory() as tmp:
         recs, _, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"), make=_scripted(script))
         assert recs[0]["guard_override"] is None and recs[0]["final_action"] == "act_submitted", recs[0]
+
+
+def test_approval_records_who_decided():
+    # root cause: auto_approve and cli_approve both recorded a bare {"type": "approve"}, so a record could not say if a human approved
+    owner = lambda ev, action, d: ("approve", None)  # noqa: E731  (no `by` attribute = the owner answered, like cli_approve)
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, _, _ = _run(tmp, _ev("evt-01"), owner)
+        assert recs[0]["approval"] == {"type": "approve", "by": "owner"}
+        recs, _, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"))
+        assert recs[0]["approval"] == {"type": "approve", "by": "auto"}
 
 
 def test_second_submit_for_same_notice_is_auto_rejected_not_asked():
