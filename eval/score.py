@@ -16,6 +16,7 @@ from pathlib import Path
 import subprocess
 import sys
 import urllib.request
+import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -59,16 +60,14 @@ def flips(a: dict[str, str], b: dict[str, str], labels: dict, pa: str = "profile
     return {"labelled": len(want), "reproduced": len(ok), "events": want, "ok": ok}
 
 
-def gate_only(profile: dict, notices: dict, events: list[dict], labels: dict, key: str, hist: dict, today: date) -> dict[str, str]:
+def gate_only(profile: dict, notices: dict, events: list[dict], hist: dict, today: date) -> dict[str, str]:
     """Gate decision per event without an LLM: 'silent' or 'escalate'. History evolves as a replay would
-    (seen after each event; an escalated act-label event counts as applied)."""
+    (seen after each event; nothing is ever marked applied, so labels never leak into the gate's input)."""
     out = {}
     for ev in events:
         n = notices[ev["notice_id"]]
         res = gate.decide(ev, n, profile, hist, today, notices_by_id=notices)
         out[ev["event_id"]] = res["verdict"]
-        if res["verdict"] == "escalate" and labels[ev["event_id"]][key] == "act" and ev["notice_id"] not in hist["applied"]:
-            hist["applied"].append(ev["notice_id"])
         if ev.get("type") == "correction":
             notices = {**notices, ev["notice_id"]: gate._apply_changes(n, ev.get("changes"))[0]}
         history_mod.mark_seen(hist, notices[ev["notice_id"]])
@@ -141,25 +140,29 @@ def _fixtures():
 def run_model(model: str, out: Path, labels: dict, extra_env: dict | None = None) -> dict:
     """Live replay of both profiles with `model` (in parallel, auto-approve y), then score. Needs OPENROUTER_API_KEY."""
     env = {**os.environ, "OPP_MODEL": model, **(extra_env or {})}
-    procs = {}
+    procs, rid = {}, uuid.uuid4().hex[:6]  # fresh run id: a records file left in --out can never be mistaken for this run
     for p in PROFILES:
         d = out / p
         cmd = [sys.executable, "-m", "oppagent.runner", "--profile", str(ROOT / "data" / f"{p}.json"), "--auto-approve", "y",
-               "--workdir", str(d / "work"), "--records-dir", str(d), "--run-id", f"{p}-run"]
+               "--workdir", str(d / "work"), "--records-dir", str(d), "--run-id", f"{p}-{rid}"]
         log = (d / "stdout.txt")
         d.mkdir(parents=True, exist_ok=True)
         procs[p] = (subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log.open("wb"), stderr=subprocess.STDOUT), d)
     recs = {}
     for p, (proc, d) in procs.items():
         proc.wait()
-        recs[p] = load_records(d / f"{p}-run.jsonl")
+        f = d / f"{p}-{rid}.jsonl"
+        recs[p] = (load_records(f) if f.exists() else {}, proc.returncode)
+    rcs = {p: recs[p][1] for p in PROFILES}
+    recs = {p: recs[p][0] for p in PROFILES}
     preds = {p: {e: decision(r) for e, r in recs[p].items()} for p in PROFILES}
     res = {"model": model, "profiles": {}}
     for p in PROFILES:
         s = score(preds[p], labels, p)
         i, o = tokens(recs[p])
-        res["profiles"][p] = {**s, "errors": sum(1 for r in recs[p].values() if r.get("error")),
-                              "input_tokens": i, "output_tokens": o}
+        errors = sum(1 for r in recs[p].values() if r.get("error")) + sum(1 for e in labels if e not in recs[p])
+        res["profiles"][p] = {**s, "errors": errors or int(bool(rcs[p])),  # missing events and a failed runner are errors too
+                              "returncode": rcs[p], "input_tokens": i, "output_tokens": o}
     res["flips"] = flips(preds["profile"], preds["profile_b"], labels)
     try:
         pr = pricing(model, fetch_models())
@@ -215,7 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         for key in ([a.profile] if a.profile else PROFILES):
             prof = json.loads((ROOT / "data" / f"{key}.json").read_text(encoding="utf-8"))
             hist = history_mod.load(ROOT / "data" / "history_seed.json")
-            preds = gate_only(prof, notices, events, labels, key, hist, today)
+            preds = gate_only(prof, notices, events, hist, today)
             rep = gate_only_report(preds, labels, key)
             ok = rep["silent_gated"] == rep["silent_labels"] and not rep["act_hold_wrongly_gated"]
             bad += not ok

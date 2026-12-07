@@ -62,3 +62,28 @@ if __name__ == "__main__":
         if n.startswith("test_"):
             f()
     print("test_score: all passed")
+
+
+def test_run_model_ignores_stale_records_and_counts_a_dead_runner_as_errors():
+    # root cause: run_model read a fixed <profile>-run.jsonl, so a file left in --out scored 16/16 with exit 0 even
+    # though the new runner never ran
+    score.fetch_models = lambda: (_ for _ in ()).throw(RuntimeError("offline"))
+    _, _, labels = score._fixtures()
+    with tempfile.TemporaryDirectory() as t:
+        out = Path(t)
+        for p in score.PROFILES:
+            (out / p).mkdir()
+            rows = [{"event_id": e, "final_action": "act_submitted" if labels[e][p] == "act" else labels[e][p]} for e in labels]
+            (out / p / f"{p}-run.jsonl").write_text(chr(10).join(json.dumps(r) for r in rows), encoding="utf-8")
+        res = score.run_model("x/y", out, labels, extra_env={"PYTHONIOENCODING": "bogus-codec"})  # runner cannot start
+        for x in res["profiles"].values():
+            assert x["correct"] == 0 and x["errors"] == len(labels) and x["returncode"] != 0, x
+
+
+def test_gate_only_does_not_read_labels_as_history():
+    notices, events, _ = score._fixtures()
+    hist = score.history_mod.load(ROOT / "data" / "history_seed.json")
+    applied = list(hist["applied"])
+    prof = json.loads((ROOT / "data" / "profile.json").read_text(encoding="utf-8"))
+    score.gate_only(prof, notices, events, hist, score.date.fromisoformat(events[0]["arrived_at"][:10]))
+    assert hist["applied"] == applied
