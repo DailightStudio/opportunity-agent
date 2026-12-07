@@ -113,6 +113,7 @@ class AgentSession:
         self.model = model or make_model()
         self.run_id = uuid.uuid4().hex[:8]
         self._n = 0
+        self.submitted: list[str] = []  # notice ids actually written to the outbox, in order (the runner reads this)
         self.threads: dict[str, str] = {}
         self.handlers: dict[str, TraceHandler] = {}
         self.pending: dict[str, int] = {}
@@ -167,6 +168,7 @@ class AgentSession:
             p = self.outbox / f"{notice_id}.json"
             p.write_text(json.dumps({"notice_id": notice_id, "summary": summary, "mock": True}, ensure_ascii=False, indent=1),
                          encoding="utf-8")
+            self.submitted.append(notice_id)
             return json.dumps({"submitted": True, "outbox": p.name})
         return submit_registration
 

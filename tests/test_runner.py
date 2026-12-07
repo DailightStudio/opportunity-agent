@@ -27,13 +27,13 @@ class StubSession:
     """Fake agent: decides from the label, interrupts on act. Counts calls."""
 
     def __init__(self):
-        self.started, self.resumed = [], []
+        self.started, self.resumed, self.submitted = [], [], []
         self.model = None
 
     def start(self, ev):
         self.started.append(ev["event_id"])
         d = LABELS[ev["event_id"]]["profile"]
-        self._d = d
+        self._d, self._nid = d, ev["notice_id"]
         out = {"event_id": ev["event_id"], "interrupt": None, "verdict": None, "approval": None,
                "tool_calls": [], "usage": {"input_tokens": 1, "output_tokens": 1}, "files_written": []}
         if d == "act":
@@ -44,6 +44,8 @@ class StubSession:
 
     def resume(self, eid, decision, message=None):
         self.resumed.append((eid, decision, message))
+        if any(d["type"] == "approve" for d in decision):
+            self.submitted.append(self._nid)
         return {"event_id": eid, "interrupt": None, "approval": None, "tool_calls": [], "usage": {}, "files_written": [],
                 "verdict": {"decision": "act", "reason": "r", "evidence": [], "hold_question": None}}
 
@@ -118,3 +120,84 @@ def test_auto_approve_writes_outbox_with_real_session():
         assert r["files_written"] == ["out/evt-01/draft.md"]
         assert {"check_eligibility", "lookup_history", "submit_registration"} <= {c["name"] for c in r["tool_calls"]}
         assert (Path(tmp) / "history.json").exists()
+
+
+# --- fix(runner): outbox/approval consistency, mismatch, guard, aliasing, redaction, unique run_id ---
+from test_agent import VERDICT  # noqa: E402
+
+
+def _scripted(script):
+    return lambda p, n, h, ws, ob, t: AgentSession(p, n, h, ws, ob, t, model=ScriptedModel(script=script))  # noqa: E731
+
+
+def _ev(eid):
+    return [e for e in EVENTS if e["event_id"] == eid]
+
+
+def _outbox(tmp):
+    return sorted(q.name for q in (Path(tmp) / "outbox").glob("*")) if (Path(tmp) / "outbox").exists() else []
+
+
+def test_submit_then_error_is_still_recorded_as_applied():
+    loop = ACT[:4] + [[("read_file", {"file_path": "/profile.json"})]] * 200  # recursion limit after the approved submit
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, hist, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"), make=_scripted(loop))
+        r = recs[0]
+        assert "GraphRecursionError" in r["error"] and r["submitted"] is True and r["final_action"] == "act_submitted"
+        assert r["approval"] == {"type": "approve"} and r["tool_calls"], r
+        assert "lk-369171" in hist["applied"] and _outbox(tmp) == ["lk-369171.json"]
+        recs2, _, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"), keep=True, make=_scripted(ACT))
+        assert recs2[0]["final_action"] == "silent" and recs2[0]["reason"] == "already_applied"  # not re-submitted
+
+
+def test_approved_submit_wins_over_a_hold_verdict():
+    hold = ACT[:4] + [[("Verdict", {"decision": "hold", "reason": "x", "evidence": [], "hold_question": "q?"})]]
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, hist, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"), make=_scripted(hold))
+        r = recs[0]
+        assert r["final_action"] == "act_submitted" and "hold" in r["verdict_mismatch"]
+        assert "lk-369171" in hist["applied"] and not hist["pending_hold"]
+
+
+def test_wrong_notice_id_is_rejected_not_applied():
+    bad = ACT[:3] + [[("submit_registration", {"notice_id": "evt-01", "summary": "s"})]] + ACT[4:]
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, hist, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"), make=_scripted(bad))
+        r = recs[0]
+        assert r["submitted"] is False and r["final_action"] == "act_no_submit", r
+        assert "lk-369171" not in hist["applied"] and _outbox(tmp) == []
+        assert all(x["id"] != "lk-369171" for x in hist["rejected"]), "an auto-reject must not silence the notice"
+
+
+def test_guard_checks_agent_eligibility_output():
+    out = '{"status": "ineligible", "findings": []}'
+    calls = [{"name": "check_eligibility", "args": {}, "output": out}]
+    assert runner.guard("act", {"eligibility": {"status": "eligible"}}, calls) == "guard_override: hard ineligible"
+    assert runner.guard("act", {"eligibility": {"status": "eligible"}}, [dict(calls[0], output='{"status": "eligible"}')]) is None
+
+
+def test_session_does_not_mutate_runner_notices_and_duplicate_correction_is_silent():
+    silent = [[("Verdict", {"decision": "silent", "reason": "x", "evidence": []})]] * 5
+    ev15 = _ev("evt-15")[0]
+    before = NOTICES["wv-112285"]["end"]
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, _, _ = _run(tmp, [ev15, dict(ev15, event_id="evt-15b")], runner.auto_approve("y"), make=_scripted(silent))
+        assert NOTICES["wv-112285"]["end"] == before, "caller's notices dict was mutated"
+        assert recs[0]["gate"]["verdict"] == "escalate"
+        assert recs[1]["gate"]["reason"] == "correction without impact"  # the first correction was applied exactly once
+
+
+def test_error_text_never_carries_the_api_key_and_run_ids_are_unique():
+    import os
+    os.environ["OPENROUTER_API_KEY"] = "sk-or-v1-abcdef0123456789"
+    try:
+        assert "abcdef0123456789" not in runner._redact("401 key sk-or-v1-abcdef0123456789 bad")
+        assert "sk-" not in runner._redact("Bearer sk-live_ABCDEFGH1234")
+    finally:
+        del os.environ["OPENROUTER_API_KEY"]
+    with tempfile.TemporaryDirectory() as tmp:
+        ids = set()
+        for _ in range(2):
+            runner.main(["--only", "evt-06", "--workdir", tmp, "--records-dir", tmp])  # silent event: no key needed
+        ids = {json.loads(l)["run_id"] for f in Path(tmp).glob("*.jsonl") for l in f.read_text(encoding="utf-8").splitlines()}
+        assert len(ids) == 2, ids
