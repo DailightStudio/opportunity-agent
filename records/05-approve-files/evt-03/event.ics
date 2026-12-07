@@ -1,10 +1,10 @@
 BEGIN:VCALENDAR
 VERSION:2.0
-PRODID:-//Assistant//Notice Reminder//KO
+PRODID:-//Assistant//Notice Alarm//KO
 BEGIN:VEVENT
 DTSTART;VALUE=DATE:20261217
 DTEND;VALUE=DATE:20261218
-SUMMARY:세종사이버대학교 전국민 AI 공모전 마감 3일 전 알림
-DESCRIPTION:AI 불씨 공모전 마감일(2026-12-20) 3일 전입니다.
+SUMMARY:세종사이버대학교 전국민 AI 공모전 (AI 불씨) 마감 3일 전 알림
+DESCRIPTION:공모전 마감일: 2026-12-20. 제출 서류를 최종 점검하고 접수하세요.
 END:VEVENT
 END:VCALENDAR

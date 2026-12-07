@@ -2,7 +2,7 @@
 
 2026 LangChain Personal Agent Hackathon 출품작. 공모전·지원사업 공고가 하루에도 수십 건 올라오는 1인 개발자 한 명을 위한 개인 에이전트다.
 공고 한 건이 들어올 때마다 **act**(지원 준비·제출 요청) / **hold**(주인에게 한 가지 물어봄) / **silent**(조용히 넘김) 중 하나로 정하고,
-이유와 근거 줄을 JSONL 실행 기록으로 남긴다. 외부 행동(제출)은 사람이 승인해야만 나간다.
+이유와 근거 줄을 JSONL 실행 기록으로 남긴다. 외부 행동(제출)은 사람이 승인해야만 나간다(`records/` 의 01·02 는 사람 없이 `--auto-approve y` 로 돌린 녹화이고, 승인 주체는 기록의 `approval.by` 가 `auto`/`owner` 로 남긴다).
 
 ## 문제와 사용자
 
@@ -26,8 +26,8 @@ python eval/score.py --gate-only            # 키 없이 재현되는 점수: �
 
 ```bash
 cp .env.example .env        # OPENROUTER_API_KEY= 에 키를 넣는다
-# OPP_MODEL 기본값: deepseek/deepseek-v4-flash.  더 강한 모델: OPP_MODEL=anthropic/claude-sonnet-5.5
-# PROVIDER=deepseek 로 두면 DEEPSEEK_API_KEY 와 https://api.deepseek.com 을 쓴다 (같은 코드 경로).
+# OPP_MODEL 은 비워 두면 PROVIDER 별 기본값(openrouter: deepseek/deepseek-v4-flash, deepseek: deepseek-chat).  더 강한 모델: OPP_MODEL=anthropic/claude-sonnet-5.5
+# PROVIDER=deepseek 로 두면 DEEPSEEK_API_KEY 와 https://api.deepseek.com 을 쓴다 (같은 코드 경로). OPP_MODEL 은 그 provider 의 모델 id 여야 한다.
 
 python -m oppagent.runner                                   # 이벤트 16건 replay, 제출 요청마다 "승인? [y/N]"
 python -m oppagent.runner --auto-approve y                  # 프롬프트 없이 (녹화·테스트용)
@@ -84,7 +84,7 @@ events/replay.jsonl ──► runner.py (이벤트마다)
 
 한계(솔직하게):
 
-- 입력은 고정 fixture(공개 공고 15건 발췌, 이벤트 16건 중 정정 공지 1건과 "청년" 나이 숫자를 지운 변형 공고 1건은 합성)이고 라이브 수집은 이 저장소 밖이다.
+- 입력은 고정 fixture(공고 15건 = 공개 공고 발췌 14건 + 합성 1건 `ck-202612030016-noage`("청년" 나이 숫자를 지운 변형), 이벤트 16건 중 정정 공지 1건도 합성)이고 라이브 수집은 이 저장소 밖이다.
 - 자격 판정은 한국어 정규식이다. 처음 보는 표현은 놓칠 수 있다(놓치면 에이전트가 읽고 판단한다).
 - 제출은 모의(`outbox/*.json`, `"mock": true`)다. 실제 접수 사이트에는 아무것도 보내지 않는다.
 - LLM 실행마다 결과가 조금 달라진다. 같은 act 라도 모델이 가끔 `submit_registration` 을 부르지 않고 끝낸다(`act_no_submit`, 결정은 act 로 센다). 점수는 1회 실행 값이다.
@@ -94,6 +94,7 @@ events/replay.jsonl ──► runner.py (이벤트마다)
 ## 평가 (`eval/score.py`)
 
 라벨 `eval/labels.json` 은 이벤트 16건 × 프로필 2개. 모델 호출 1회씩(단일 실행), 가격은 2026-12-07 OpenRouter `/api/v1/models` 의 값이고 캐시 할인은 계산하지 않았다.
+아래 표의 원자료(혼동행렬·틀린 이벤트·토큰·비용)는 `eval/results/<모델>.json` 에 커밋돼 있다(`eval/score.py --run` 이 쓰는 `summary.json` 사본).
 
 | 모델 | 프로필 A(서울 35세) | 프로필 B(부산 28세) | 프로필 간 결정 변화 | 비용(두 프로필 합) |
 |---|---|---|---|---|
@@ -110,23 +111,29 @@ events/replay.jsonl ──► runner.py (이벤트마다)
 ## 실행 기록 (`records/`)
 
 `bash scripts/make_records.sh` 로 전부 다시 만든다(deepseek 기본, `OPENROUTER_API_KEY` 필요, 약 $0.1·5분). 대화형 입력은 stdin 으로 흘려 넣어서 터미널 없이 재현된다.
+스크립트는 임시 폴더(`.scratch/rec/out`)에 만든 뒤 마지막에 `records/` 로 옮기고 `SHA256SUMS` 를 다시 만든다. 03·05·06 은 기대한 결과(`act_rejected`·`act_submitted`)가 안 나오면(모델이 act 만 하고 제출을 안 부르는 경우) 최대 `TRIES`(기본 3)번 다시 돌고, 그래도 안 되면 `records/` 를 건드리지 않고 비정상 종료한다. 01·02 는 이벤트가 예외로 끝나면 같은 방식으로 다시 돈다. 스크립트가 만드는 파일만 교체하고 `records/` 의 다른 파일은 지우지 않는다.
 `records/` 는 `.gitattributes` 로 줄바꿈을 바꾸지 않게 해 둬서 아래 해시가 어느 OS 에서도 같다 (`cd records && sha256sum -c SHA256SUMS`).
 
 | 파일 | 내용 | 보여주는 것 | SHA-256 (앞 16자) |
 |---|---|---|---|
-| `01-owner-full.jsonl` | 프로필 A 전체 16건, `--auto-approve y` | act·silent(중복·이미 지원·전에 거절·학생 전용·지역)·hold(현장·참가비·"청년")·정정 | `f3bdeba530b62fe4` |
-| `02-profile_b-full.jsonl` | 프로필 B 전체 16건 | 같은 공고가 다른 결정으로 | `a78d97b5102c84c4` |
-| `03-reject.jsonl` | evt-02 한 건, 승인 프롬프트에 `n` + 사유 입력 | 승인 거절: `act_rejected`, 사유가 history 에 저장 | `5919a050fcf69eb7` |
-| `04-reject-replay.jsonl` | 같은 evt-02 를 `--keep-history` 로 다시 | `silent`, `rejected_before: 이번 달은 박람회 출품 안 함` (에이전트 호출 없음) | `a452971ddfa1e3fa` |
-| `05-approve.jsonl` | evt-03 한 건, 프롬프트에 `y` | 승인: `act_submitted`. 산출물은 `05-approve-files/`(draft·checklist·.ics·outbox) | `0fa21e8b01724d35` |
-| `06-correction.jsonl` | evt-03 승인 뒤 evt-15(마감 12/28 연장 정정) | 이미 지원한 공고의 정정이 silent 가 아니라 재판단되어 정정 제출 | `32b33e3d8f0d90d3` |
+| `01-owner-full.jsonl` | 프로필 A 전체 16건, `--auto-approve y`(승인은 `approval.by: "auto"`, 사람이 누른 게 아님; evt-03 은 act 라고만 하고 제출 없이 끝나 `act_no_submit`) | act·silent(중복·이미 지원·전에 거절·학생 전용·지역)·hold(현장·참가비·"청년")·정정 | `4fd92664ddafb567` |
+| `02-profile_b-full.jsonl` | 프로필 B 전체 16건, `--auto-approve y`(`by: "auto"`) | 같은 공고가 다른 결정으로 | `ddc12e84fbc1d212` |
+| `03-reject.jsonl` | evt-02 한 건, 승인 프롬프트에 `n` + 사유를 stdin 으로 입력(`by: "owner"`, 대본 입력이라 실제 사람 클릭은 아님) | 승인 거절: `act_rejected`, 사유가 history 에 저장 | `6160d882c3888ca9` |
+| `04-reject-replay.jsonl` | 같은 evt-02 를 `--keep-history` 로 다시 | `silent`, `rejected_before: 이번 달은 박람회 출품 안 함` (에이전트 호출 없음) | `cecc3aa666ac46da` |
+| `05-approve.jsonl` | evt-03 한 건, 프롬프트에 `y`(`by: "owner"`) | 승인: `act_submitted`. 산출물은 `05-approve-files/`(draft·checklist·.ics·outbox) | `8e815f30c69a7ba1` |
+| `06-correction.jsonl` | evt-03 승인(`--auto-approve y`) 뒤 evt-15(마감 12/28 연장 정정) | 이미 지원한 공고의 정정이 silent 가 아니라 재판단되어 정정 제출 | `b55b497c77b28d59` |
 
-기록 한 줄: `{run_id, event_id, notice_id, type, profile, gate, tool_calls[이름·인자·출력], verdict{decision, reason, evidence}, guard_override, approval, submitted, final_action, hold_reason, files_written, usage, model, ts}`.
+기록 한 줄(항상 있는 키): `{run_id, event_id, notice_id, type, profile, gate{verdict, reason, eligibility}, tool_calls[이름·인자·출력], verdict{decision, reason, evidence, hold_question}, guard_override, approval, submitted, final_action, hold_reason, reason, files_written, model, ts}`.
+
+- `approval`: 승인 요청이 없었으면 `null`. 있으면 `{type: approve|reject, message?, by: auto|owner}`(한 이벤트에 요청이 여러 번이면 배열). `by: auto` 는 `--auto-approve` 와 runner 가 대신 거절한 경우(중복 제출·잘못된 notice_id·guard), `owner` 는 프롬프트에 답한 경우다. `message` 는 거절일 때만 있다. history 에 남는 거절 사유는 `--auto-approve n` 이면 `자동 거절(auto)` 이다.
+- `reason`: 게이트가 거른 silent 는 게이트 사유, 그 외에는 `verdict.reason`(guard 가 뒤집었으면 guard 사유).
+- 게이트에서 끝난 silent 는 에이전트가 안 돌아서 `model`·`tool_calls`·`verdict`·`files_written` 이 `null` 이고 `usage` 키가 없다. `usage{input_tokens, output_tokens}` 는 에이전트가 돈 이벤트에만 있다.
+- 조건부 키: `verdict_mismatch`(승인된 제출이 나간 뒤 verdict 가 act 가 아닐 때), `error`(이벤트가 예외로 끝남. `final_action` 은 `error`, 이미 제출이 나갔다면 `act_submitted`).
 
 ## 기존 자산 vs 새로 만든 것
 
 - 가져온 것: 저자의 비공개 공모전 스캐너에서 중복 판정(`oppagent/vendor/dedupe.py`)과 자격 정규식 일부(`oppagent/vendor/rules.py`)를 복사해 중립 문서로 정리했다.
-- 새로 만든 것: 나이·현장·프로필 기반 지역 판정(`eligibility.py`), 이력(`history.py`), 게이트(`gate.py`), Deep Agent 연결·도구·프롬프트·승인(`agent.py`), 인용 검사(`cite.py`), 추적(`trace.py`), runner, 평가(`eval/score.py`), fixture·라벨, 테스트 58개.
+- 새로 만든 것: 나이·현장·프로필 기반 지역 판정(`eligibility.py`), 이력(`history.py`), 게이트(`gate.py`), Deep Agent 연결·도구·프롬프트·승인(`agent.py`), 인용 검사(`cite.py`), 추적(`trace.py`), runner, 평가(`eval/score.py`), fixture·라벨, 테스트 61개.
 
 ## 선택: LangSmith
 

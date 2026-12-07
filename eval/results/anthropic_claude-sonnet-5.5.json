@@ -1,0 +1,88 @@
+{
+ "model": "anthropic/claude-sonnet-5.5",
+ "profiles": {
+  "profile": {
+   "total": 16,
+   "correct": 16,
+   "accuracy": 1.0,
+   "matrix": {
+    "act": {
+     "act": 6,
+     "hold": 0,
+     "silent": 0,
+     "missing": 0
+    },
+    "hold": {
+     "act": 0,
+     "hold": 4,
+     "silent": 0,
+     "missing": 0
+    },
+    "silent": {
+     "act": 0,
+     "hold": 0,
+     "silent": 6,
+     "missing": 0
+    }
+   },
+   "mismatches": [],
+   "errors": 0,
+   "input_tokens": 303788,
+   "output_tokens": 14599,
+   "cost_usd": 0.753566
+  },
+  "profile_b": {
+   "total": 16,
+   "correct": 15,
+   "accuracy": 0.9375,
+   "matrix": {
+    "act": {
+     "act": 7,
+     "hold": 1,
+     "silent": 0,
+     "missing": 0
+    },
+    "hold": {
+     "act": 0,
+     "hold": 4,
+     "silent": 0,
+     "missing": 0
+    },
+    "silent": {
+     "act": 0,
+     "hold": 0,
+     "silent": 4,
+     "missing": 0
+    }
+   },
+   "mismatches": [
+    {
+     "event_id": "evt-13",
+     "label": "act",
+     "pred": "hold"
+    }
+   ],
+   "errors": 0,
+   "input_tokens": 333475,
+   "output_tokens": 17859,
+   "cost_usd": 0.84554
+  }
+ },
+ "flips": {
+  "labelled": 3,
+  "reproduced": 2,
+  "events": [
+   "evt-10",
+   "evt-11",
+   "evt-13"
+  ],
+  "ok": [
+   "evt-10",
+   "evt-11"
+  ]
+ },
+ "pricing_usd_per_token": [
+  2e-06,
+  1e-05
+ ]
+}

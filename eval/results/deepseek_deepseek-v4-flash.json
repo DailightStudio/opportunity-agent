@@ -1,0 +1,83 @@
+{
+ "model": "deepseek/deepseek-v4-flash",
+ "profiles": {
+  "profile": {
+   "total": 16,
+   "correct": 16,
+   "accuracy": 1.0,
+   "matrix": {
+    "act": {
+     "act": 6,
+     "hold": 0,
+     "silent": 0,
+     "missing": 0
+    },
+    "hold": {
+     "act": 0,
+     "hold": 4,
+     "silent": 0,
+     "missing": 0
+    },
+    "silent": {
+     "act": 0,
+     "hold": 0,
+     "silent": 6,
+     "missing": 0
+    }
+   },
+   "mismatches": [],
+   "errors": 0,
+   "input_tokens": 192782,
+   "output_tokens": 19645,
+   "cost_usd": 0.02088648
+  },
+  "profile_b": {
+   "total": 16,
+   "correct": 16,
+   "accuracy": 1.0,
+   "matrix": {
+    "act": {
+     "act": 8,
+     "hold": 0,
+     "silent": 0,
+     "missing": 0
+    },
+    "hold": {
+     "act": 0,
+     "hold": 4,
+     "silent": 0,
+     "missing": 0
+    },
+    "silent": {
+     "act": 0,
+     "hold": 0,
+     "silent": 4,
+     "missing": 0
+    }
+   },
+   "mismatches": [],
+   "errors": 0,
+   "input_tokens": 265597,
+   "output_tokens": 25784,
+   "cost_usd": 0.028544849999999997
+  }
+ },
+ "flips": {
+  "labelled": 3,
+  "reproduced": 3,
+  "events": [
+   "evt-10",
+   "evt-11",
+   "evt-13"
+  ],
+  "ok": [
+   "evt-10",
+   "evt-11",
+   "evt-13"
+  ]
+ },
+ "pricing_usd_per_token": [
+  9e-08,
+  1.8e-07
+ ]
+}
