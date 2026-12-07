@@ -8,8 +8,8 @@
 {"event_id": "evt-08", "arrived_at": "2026-12-07T10:10:00+09:00", "type": "new", "notice_id": "wv-112696"}
 {"event_id": "evt-09", "arrived_at": "2026-12-07T10:20:00+09:00", "type": "new", "notice_id": "ck-superb-bdai"}
 {"event_id": "evt-10", "arrived_at": "2026-12-07T10:30:00+09:00", "type": "new", "notice_id": "ks-176563"}
-{"event_id": "evt-11", "arrived_at": "2026-12-07T10:40:00+09:00", "type": "new", "notice_id": "lk-366898"}
-{"event_id": "evt-12", "arrived_at": "2026-12-07T10:50:00+09:00", "type": "new", "notice_id": "ks-179824"}
-{"event_id": "evt-13", "arrived_at": "2026-12-07T11:00:00+09:00", "type": "new", "notice_id": "ck-202612010019"}
+{"event_id": "evt-11", "arrived_at": "2026-12-07T10:40:00+09:00", "type": "new", "notice_id": "lk-367508"}
+{"event_id": "evt-12", "arrived_at": "2026-12-07T10:50:00+09:00", "type": "new", "notice_id": "ks-179853"}
+{"event_id": "evt-13", "arrived_at": "2026-12-07T11:00:00+09:00", "type": "new", "notice_id": "ks-179920"}
 {"event_id": "evt-14", "arrived_at": "2026-12-07T11:10:00+09:00", "type": "new", "notice_id": "wv-112508"}
-{"event_id": "evt-15", "arrived_at": "2026-12-07T11:20:00+09:00", "type": "correction", "notice_id": "wv-112285", "changes": {"end": "2026-12-28", "note": "접수 마감일 12월 28일로 연장"}}
+{"event_id": "evt-15", "arrived_at": "2026-12-07T11:20:00+09:00", "type": "correction", "notice_id": "wv-112285", "synthetic": true, "changes": {"end": "2026-12-28", "note": "접수 마감일 12월 28일로 연장"}}

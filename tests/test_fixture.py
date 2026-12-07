@@ -3,6 +3,7 @@
 import json
 import re
 import sys
+from datetime import date
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -11,7 +12,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 from oppagent.vendor import dedupe, rules  # noqa: E402
 
-REQUIRED_NOTICE_FIELDS = ("id", "title", "organ", "url", "end", "target", "desc")
+REQUIRED_NOTICE_FIELDS = ("id", "title", "organ", "url", "end", "target", "desc", "source_excerpt")
 PII_RE = re.compile(r"\d{2,3}-\d{3,4}-\d{4}|@[a-z0-9.-]+\.(?:com|kr|net|so|org)")
 VALID_LABELS = {"act", "hold", "silent"}
 
@@ -29,6 +30,8 @@ for p in notice_paths:
     assert len(lines) >= 3, f"{p.name} expected numbered lines"
     for i, line in enumerate(lines, 1):
         assert line.startswith(f"L{i}: "), f"{p.name} line {i} missing L{i}: prefix"
+        quote = line.split(": ", 1)[1]
+        assert quote in n["source_excerpt"], f"{p.name} line {i} not found in source_excerpt"
     notices[n["id"]] = n
 
 # Privacy checks across data/, events/, eval/
@@ -68,6 +71,7 @@ for e in events:
     assert e["type"] in {"new", "correction"}
     assert e["notice_id"] in notices, f"missing notice_id {e['notice_id']}"
     if e["type"] == "correction":
+        assert e.get("synthetic") is True, "synthetic correction event must be marked synthetic=true"
         assert e["notice_id"] in seen_order, "correction must arrive after original"
         assert e.get("changes"), "correction must include changes"
     seen_order.append(e["notice_id"])
@@ -84,7 +88,12 @@ assert rules._student_only(notices["ck-superb-bdai"])
 assert rules._region_only(notices["ks-176563"])
 assert rules._fee(notices["wv-112508"])
 assert not rules._media_only(notices["wv-112508"])
-assert not rules._student_only(notices["lk-366898"])
+assert not rules._student_only(notices["lk-367508"])
+assert not rules._media_only(notices["lk-367508"])
+assert not rules._region_only(notices["lk-367508"])
+assert not rules._fee(notices["lk-367508"])
+assert not rules._fee(notices["ks-179920"])
+assert not rules._region_only(notices["ks-179920"])
 
 # Eval labels checks
 labels = json.loads((ROOT / "eval" / "labels.json").read_text(encoding="utf-8"))
@@ -97,5 +106,13 @@ for eid in event_ids:
     if entry["profile"] != entry["profile_b"]:
         flips += 1
 assert flips >= 3, f"expected >= 3 flips between profiles, got {flips}"
+
+by_eid = {e["event_id"]: e for e in events}
+for eid, entry in labels.items():
+    ev = by_eid[eid]
+    if ev["type"] == "new" and "act" in (entry["profile"], entry["profile_b"]):
+        arrived = date.fromisoformat(ev["arrived_at"][:10])
+        end_dt = date.fromisoformat(notices[ev["notice_id"]]["end"])
+        assert (end_dt - arrived).days >= 7, f"{eid} ({ev['notice_id']}) deadline < 7 days away"
 
 print(f"test_fixture: all passed ({len(notices)} notices, {len(events)} events, {flips} profile flips)")
