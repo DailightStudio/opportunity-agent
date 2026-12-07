@@ -85,7 +85,7 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                "type": ev.get("type"), "guard_override": None, "approval": None, "hold_reason": None, "submitted": False}
         n0 = len(getattr(sess, "submitted", ()))
         ds: list[dict] = []  # one decision per pending request, across resumes, each with who decided (by: auto|owner)
-        owner_ds: list[dict] = []  # the subset the owner (approve callback) made, not auto-rejects
+        asked_rej: list[dict] = []  # rejections from the approve callback, with by (the runner's own guard/dup rejects are not here)
         try:
             nid = ev["notice_id"]
             g = gate.decide(ev, notices[nid], profile, history, today, notices_by_id=notices)
@@ -118,8 +118,8 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                             decision, reason = approve(ev, action, agent_dir / "out" / ev["event_id"])
                             by = getattr(approve, "by", "owner")
                             approved_now = approved_now or decision == "approve"
-                            owner_ds.append({"type": decision})
-                            owner_ds[-1].update({"message": reason} if decision == "reject" else {})
+                            if decision == "reject":
+                                asked_rej.append({"message": reason, "by": by})
                         new.append({"type": decision, **({"message": reason} if decision == "reject" else {})})
                         ds.append({**new[-1], "by": by})
                     try:
@@ -144,12 +144,9 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                 elif rec["guard_override"]:
                     rec.update(final_action="silent", reason=rec["guard_override"])
                 elif v["decision"] == "act":
-                    owner_rej = [d for d in owner_ds if d["type"] == "reject"]
-                    if owner_rej:  # only the owner's own rejection is remembered; auto-rejects are not
-                        rec["final_action"] = "act_rejected"
-                        history["rejected"].append({"id": nid, "reason": owner_rej[0]["message"], "at": today.isoformat()})
-                    else:
-                        rec["final_action"] = "act_no_submit"
+                    rec["final_action"] = "act_rejected" if asked_rej else "act_no_submit"
+                    if asked_rej and asked_rej[0]["by"] == "owner":  # only the owner's rejection is remembered; --auto-approve n (by=auto) is recorded but must not silence the notice later
+                        history["rejected"].append({"id": nid, "reason": asked_rej[0]["message"], "at": today.isoformat()})
                     rec["reason"] = v["reason"]
                 elif v["decision"] == "hold":
                     q = v.get("hold_question") or v["reason"]

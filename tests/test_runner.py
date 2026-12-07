@@ -64,8 +64,11 @@ def test_reject_is_remembered_and_replay_is_silent():
         ev = [e for e in EVENTS if e["event_id"] == "evt-01"]
         recs, hist, stub = _run(tmp, ev, runner.auto_approve("n"))
         assert recs[0]["final_action"] == "act_rejected" and recs[0]["approval"] == {"type": "reject", "message": "자동 거절(auto)", "by": "auto"}
-        assert hist["rejected"][-1]["id"] == "lk-369171" and hist["rejected"][-1]["reason"] == "자동 거절(auto)"
+        assert hist["rejected"] == history_mod.load(ROOT / "data" / "history_seed.json")["rejected"]  # by=auto: not remembered
         assert stub.resumed == [("evt-01", [{"type": "reject", "message": "자동 거절(auto)"}], None)]  # `by` is not sent to the graph
+        owner_no = lambda e, a, d: ("reject", "이번 달은 안 함")  # noqa: E731  (no `by` = the owner answered)
+        recs, hist, _ = _run(tmp, ev, owner_no)
+        assert recs[0]["final_action"] == "act_rejected" and hist["rejected"][-1]["reason"] == "이번 달은 안 함"
         recs, _, stub2 = _run(tmp, ev, runner.auto_approve("y"), keep=True)  # saved history reloaded
         assert recs[0]["final_action"] == "silent" and recs[0]["reason"].startswith("rejected_before")
         assert stub2.started == []
