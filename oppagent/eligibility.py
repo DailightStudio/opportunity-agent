@@ -43,9 +43,16 @@ _SIDO_CANON: dict[str, str] = {
     "수도권": "수도권",
 }
 _SIDO_ALT = "|".join(sorted(_SIDO_CANON.keys(), key=len, reverse=True))
-_SOJAE_RE = re.compile(rf"(?P<loc>{_SIDO_ALT})\s*소재")
-_REGION_LABEL_RE = re.compile(rf"지역\s*[:：]?\s*(?P<loc>{_SIDO_ALT})")
+_SOJAE_RE = re.compile(
+    rf"(?P<locs>(?:{_SIDO_ALT})(?:\s*[·•ㆍ,/]\s*(?:{_SIDO_ALT}))*)\s*소재"
+)
+_REGION_LABEL_RE = re.compile(rf"(?<![가-힣])지역\s*[:：]?\s*(?P<loc>{_SIDO_ALT})")
+_REGION_VENUE_PREFIX_RE = re.compile(r"(?:행사|개최|장소|진행|모임|현장)\s*$")
 _REGION_CITIZEN_RE = re.compile(rf"(?P<loc>{_SIDO_ALT})(?:시민|도민|\s*(?:내\s*)?거주)")
+
+_ELIG_CTX_RE = re.compile(r"자격|대상연령|신청대상|응모대상|지원대상|참가대상|모집대상|대상\s*[:：]|^대상\b|신청|응모|참가|모집|제한")
+_BONUS_RE = re.compile(r"가점|우대|우선")
+_AGE_IGNORE_RE = re.compile(r"보호자|법정대리인|동의|특별상|시상|상금|부문")
 
 # Onsite patterns (exclude '비대면' and negated '본선 ... 없이')
 _ONSITE_RE = re.compile(r"오프라인|현장|(?<!비)대면|본선[^\n.]*?(?:참석|진행)")
@@ -61,20 +68,25 @@ _EXTRA_FEE_RE = re.compile(
 _FEE_FREE_WORDS_RE = re.compile(r"무료|없음|지원|환급|면제")
 
 
-def _iter_sources(notice: dict) -> list[tuple[int, str]]:
-    """Return (line_no, text) pairs from desc first, then target and title."""
-    sources: list[tuple[int, str]] = []
+def _iter_sources_with_kind(notice: dict) -> list[tuple[int, str, str]]:
+    """Return (line_no, text, kind) tuples from desc first, then target and title."""
+    sources: list[tuple[int, str, str]] = []
     for idx, raw in enumerate((notice.get("desc") or "").splitlines(), 1):
         m = _LINE_PREFIX_RE.match(raw)
         if m:
-            sources.append((int(m.group(1)), m.group(2)))
+            sources.append((int(m.group(1)), m.group(2), "desc"))
         elif raw.strip():
-            sources.append((idx, raw))
+            sources.append((idx, raw, "desc"))
     if notice.get("target"):
-        sources.append((0, notice["target"]))
+        sources.append((0, notice["target"], "target"))
     if notice.get("title"):
-        sources.append((0, notice["title"]))
+        sources.append((0, notice["title"], "title"))
     return sources
+
+
+def _iter_sources(notice: dict) -> list[tuple[int, str]]:
+    """Return (line_no, text) pairs from desc first, then target and title."""
+    return [(ln, txt) for ln, txt, _ in _iter_sources_with_kind(notice)]
 
 
 def _norm_region(token: str) -> str:
@@ -95,40 +107,70 @@ def _region_matches(required_token: str, profile_region: str) -> bool:
     return req == prof
 
 
+def _is_elig_sojae(text: str, kind: str) -> bool:
+    return (kind == "target" or bool(_ELIG_CTX_RE.search(text))) and not _BONUS_RE.search(text)
+
+
 def check_region(notice: dict, profile: dict) -> list[dict]:
     """Check region restrictions across title, target, and desc against profile.region."""
     if rules.OPEN_REGION.search(notice.get("target") or ""):
         return []
+    sources = _iter_sources_with_kind(notice)
     full_text = f"{notice.get('title') or ''} {notice.get('target') or ''} {notice.get('desc') or ''}"
-    if rules.NATIONAL.search(full_text) and not _SOJAE_RE.search(full_text):
+    has_elig_sojae = any(_is_elig_sojae(text, kind) and _SOJAE_RE.search(text) for _, text, kind in sources)
+    if rules.NATIONAL.search(full_text) and not has_elig_sojae:
         return []
 
     prof_region = (profile.get("region") or "").strip()
     matched_tokens: list[tuple[int, str, str]] = []  # (line_no, quote, region_token)
+    unclear_hits: list[tuple[int, str]] = []
 
-    for line_no, text in _iter_sources(notice):
-        for pat in (_SOJAE_RE, _REGION_LABEL_RE, _REGION_CITIZEN_RE):
-            for m in pat.finditer(text):
+    for line_no, text, kind in sources:
+        if _is_elig_sojae(text, kind):
+            for m in _SOJAE_RE.finditer(text):
+                for loc in re.findall(_SIDO_ALT, m.group("locs")):
+                    matched_tokens.append((line_no, text, loc))
+        for m in _REGION_LABEL_RE.finditer(text):
+            if not _REGION_VENUE_PREFIX_RE.search(text[:m.start()]):
                 matched_tokens.append((line_no, text, m.group("loc")))
+        for m in _REGION_CITIZEN_RE.finditer(text):
+            matched_tokens.append((line_no, text, m.group("loc")))
         for m in rules.REGION.finditer(text):
             tok = m.group(0)
-            if "소재" in tok and not _SOJAE_RE.search(text):
+            if "소재" in tok:
                 continue
-            matched_tokens.append((line_no, text, tok))
+            canon = _norm_region(tok)
+            if canon in _SIDO_CANON.values():
+                matched_tokens.append((line_no, text, tok))
+            else:
+                earlier = re.findall(_SIDO_ALT, text[:m.start()])
+                if earlier:
+                    matched_tokens.append((line_no, text, earlier[-1]))
+                else:
+                    unclear_hits.append((line_no, text))
 
-    if not matched_tokens:
-        return []
-    if any(_region_matches(tok, prof_region) for _, _, tok in matched_tokens):
-        return []
+    if matched_tokens:
+        if any(_region_matches(tok, prof_region) for _, _, tok in matched_tokens):
+            return []
+        line_no, quote, _ = matched_tokens[0]
+        return [{
+            "rule": "region",
+            "line_no": line_no,
+            "quote": quote,
+            "verdict": "ineligible",
+            "reason": "region_mismatch",
+        }]
 
-    line_no, quote, _ = matched_tokens[0]
-    return [{
-        "rule": "region",
-        "line_no": line_no,
-        "quote": quote,
-        "verdict": "ineligible",
-        "reason": "region_mismatch",
-    }]
+    if unclear_hits:
+        line_no, quote = unclear_hits[0]
+        return [{
+            "rule": "region",
+            "line_no": line_no,
+            "quote": quote,
+            "verdict": "unclear",
+            "reason": "region_unclear",
+        }]
+    return []
 
 
 def _eval_age_constraints(text: str, age: int, ref_year: int) -> list[bool]:
@@ -175,27 +217,25 @@ def _check_age(notice: dict, profile: dict, ref_year: int) -> list[dict]:
         return []
 
     explicit_hits: list[tuple[int, str, bool]] = []
-    for line_no, text in _iter_sources(notice):
+    for line_no, text, kind in _iter_sources_with_kind(notice):
+        if kind != "target" and _AGE_IGNORE_RE.search(text):
+            continue
         evals = _eval_age_constraints(text, int(age), ref_year)
         if evals:
-            # A line with multiple tracks (e.g., 청년부 OR 성인부) passes if any track passes.
+            # Multiple ranges/tracks on one line (e.g., 청년부/성인부) pass if any track passes.
             explicit_hits.append((line_no, text, any(evals)))
 
     if explicit_hits:
-        if any(not ok for _, _, ok in explicit_hits):
-            # If all explicit tracks across lines exclude age (or a hard requirement line fails)
-            # Check if another line only restates a track; fail if no passing track OR single cap fails.
-            passing = [h for h in explicit_hits if h[2]]
-            failing = [h for h in explicit_hits if not h[2]]
-            if not passing or len(failing) == len(explicit_hits):
-                line_no, quote, _ = failing[0]
-                return [{
-                    "rule": "age",
-                    "line_no": line_no,
-                    "quote": quote,
-                    "verdict": "ineligible",
-                    "reason": "age_mismatch",
-                }]
+        failing = [h for h in explicit_hits if not h[2]]
+        if failing:
+            line_no, quote, _ = failing[0]
+            return [{
+                "rule": "age",
+                "line_no": line_no,
+                "quote": quote,
+                "verdict": "ineligible",
+                "reason": "age_mismatch",
+            }]
         return []
 
     # No explicit age numbers anywhere; "청년" in target/desc is ambiguous.

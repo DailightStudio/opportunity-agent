@@ -122,9 +122,83 @@ def test_student_onsite_and_fee_checks():
         assert res_112508["findings"][0]["line_no"] == 5
 
 
+def test_review_f1_to_f6_repros():
+    prof_a = _load_profile("profile")     # age 35, 서울, onsite_ok=False
+    prof_b = _load_profile("profile_b")   # age 28, 부산, onsite_ok=True
+
+    # F1: national notice + bonus points for Seoul companies must remain eligible for Busan
+    n_f1 = {
+        "id": "f1", "title": "AI 공모전", "target": "",
+        "desc": "L1: 전국 누구나 참가 가능\nL2: 서울 소재 기업은 가점 부여",
+    }
+    assert eligibility.check(n_f1, prof_b, today=TODAY)["status"] == "eligible"
+
+    # F2: multi-region lists before 소재 (· and ,)
+    for sep in ("·", ", "):
+        n_f2 = {
+            "id": "f2", "title": "동남권 지원사업", "target": "",
+            "desc": f"L1: 참가자격: 부산{sep}울산{sep}경남 소재 기업",
+        }
+        assert eligibility.check(n_f2, prof_b, today=TODAY)["status"] == "eligible"
+        assert eligibility.check(n_f2, prof_a, today=TODAY)["status"] == "ineligible"
+
+    # F3: event venue "행사 지역: 서울 코엑스" and venue address without 전국
+    n_f3 = {
+        "id": "f3", "title": "AI 컨퍼런스", "target": "",
+        "desc": "L1: 행사 지역: 서울 코엑스\nL2: 참가자격: 대학생 및 일반",
+    }
+    assert eligibility.check(n_f3, prof_b, today=TODAY)["status"] == "eligible"
+    n_f3_addr = {
+        "id": "f3-addr", "title": "창업 지원", "target": "",
+        "desc": "L1: 주 소 지: 서울특별시 송파구 중대로 135\nL2: 참가자격: AI 개발자",
+    }
+    assert eligibility.check(n_f3_addr, prof_b, today=TODAY)["status"] == "eligible"
+
+    # F4: 구/군 preceded by 시도 maps to 시도; 구/군 without 시도 returns unclear
+    n_f4 = {
+        "id": "f4", "title": "청년 지원", "target": "",
+        "desc": "L1: 서울시 강남구 거주 청년 (만 19~39세)",
+    }
+    assert eligibility.check(n_f4, prof_a, today=TODAY)["status"] == "eligible"
+    assert eligibility.check(n_f4, prof_b, today=TODAY)["status"] == "ineligible"
+
+    n_f4_unclear = {
+        "id": "f4-unclear", "title": "청년 지원", "target": "",
+        "desc": "L1: 강남구 거주 청년 (만 19~39세)",
+    }
+    res_f4_u = eligibility.check(n_f4_unclear, prof_a, today=TODAY)
+    assert res_f4_u["status"] == "unclear"
+    assert res_f4_u["findings"][0]["reason"] == "region_unclear"
+
+    # F5: age bounds on separate lines are AND-ed (age 45 fails)
+    n_f5 = {
+        "id": "f5", "title": "청년 챌린지", "target": "",
+        "desc": "L1: 만 19세 이상\nL2: 만 39세 이하",
+    }
+    prof_45 = dict(prof_a, age=45)
+    res_f5 = eligibility.check(n_f5, prof_45, today=TODAY)
+    assert res_f5["status"] == "ineligible"
+    assert res_f5["findings"][0]["reason"] == "age_mismatch"
+    assert eligibility.check(n_f5, prof_a, today=TODAY)["status"] == "eligible"
+
+    # F6: non-eligibility age mentions (guardian consent, award category) must not fail age 35
+    n_f6_guardian = {
+        "id": "f6-g", "title": "AI 공모전", "target": "",
+        "desc": "L1: 참가자격: 제한없음\nL2: 만 14세 미만은 보호자 동의 필요",
+    }
+    assert eligibility.check(n_f6_guardian, prof_a, today=TODAY)["status"] == "eligible"
+
+    n_f6_award = {
+        "id": "f6-a", "title": "AI 공모전", "target": "",
+        "desc": "L1: 참가자격: 누구나\nL2: 대상 1팀 500만원, 20세 이하 부문 특별상",
+    }
+    assert eligibility.check(n_f6_award, prof_a, today=TODAY)["status"] == "eligible"
+
+
 if __name__ == "__main__":
     test_age_patterns_and_profile_flip()
     test_age_unclear_youth_without_numbers()
     test_region_checks()
     test_student_onsite_and_fee_checks()
+    test_review_f1_to_f6_repros()
     print("test_eligibility: all passed")
