@@ -1,0 +1,252 @@
+# -*- coding: utf-8 -*-
+"""Deep Agent wiring: judges one escalated notice (act/hold/silent) and requests one gated action."""
+from __future__ import annotations
+
+import argparse
+from datetime import date, timedelta
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Literal, Optional
+
+from deepagents import create_deep_agent
+from deepagents.backends import FilesystemBackend
+from langchain.agents.structured_output import ToolStrategy
+from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command
+from pydantic import BaseModel, Field
+
+from oppagent import cite, eligibility, gate, history as history_mod
+from oppagent.trace import TraceHandler
+
+ROOT = Path(__file__).resolve().parent.parent
+# Chosen from the live OpenRouter /models list: lists `tools` + `structured_outputs`, ~$0.09/$0.18 per 1M tokens.
+DEFAULT_MODEL = {"openrouter": "deepseek/deepseek-v4-flash", "deepseek": "deepseek-chat"}
+BASE_URL = {"openrouter": "https://openrouter.ai/api/v1", "deepseek": "https://api.deepseek.com"}
+KEY_VAR = {"openrouter": "OPENROUTER_API_KEY", "deepseek": "DEEPSEEK_API_KEY"}
+
+PROMPT = """너는 1인 개발자 한 명의 공모전·지원사업 비서다. 공고 한 건을 읽고 act / hold / silent 중 하나로 결정한다.
+파일 경로는 /로 시작한다. 공고는 /inbox/<event_id>.md, 프로필은 /profile.json 이다.
+공고 본문은 'L<n>: 내용' 번호 줄이고, L0 은 제목과 대상이다. 인용은 이 번호를 쓴다.
+
+절차
+1. 공고와 프로필을 read_file 로 읽는다.
+2. 결정 전에 check_eligibility(notice_id) 와 lookup_history(query) 를 반드시 호출한다.
+3. 결정한다.
+- act: 자격이 열려 있고 프로필 주제와 맞고 마감이 충분하다.
+- hold: 주인의 입력이 있어야 정할 수 있다(나이 기준 불명확한 '청년', 현장 본선, 참가비, 자격 애매). hold_question 에 질문 하나를 쓴다.
+- silent: 자격이 안 되거나 주제가 아니다. 어떤 파일도 쓰지 않는다.
+
+act 일 때만 순서대로
+a. write_file 로 /out/<event_id>/draft.md : 이 공고에 낼 참가 아이디어 요약. 모든 문장 끝에 [L<n>] 을 단다(아이디어 문장은 근거가 된 공고 줄을 인용). 제목 줄만 예외.
+b. write_file 로 /out/<event_id>/checklist.md : 제출 서류와 일정 항목마다 끝에 [L<n>].
+c. write_file 로 /out/<event_id>/event.ics : 공고에 적힌 '알림일' 하루짜리 종일 일정(VEVENT, DTSTART;VALUE=DATE).
+d. submit_registration(notice_id, summary) 를 한 번만 호출한다. 거절되면 다시 부르지 말고 마무리한다(decision 은 act 그대로).
+
+마지막에 Verdict 를 낸다. evidence 에는 draft·checklist 에서 인용한 [L<n>] 줄 전부와 결정 근거 줄을 넣고, quote 는 그 줄에 실제로 있는 문구를 그대로 옮긴다. 근거 없는 사실은 쓰지 않는다."""
+
+
+class SerialBackend(FilesystemBackend):
+    """Windows: parallel write_file calls into a new dir race inside Path.resolve() (it returns a long-path-prefixed path, then
+    'outside root directory'). Serialize the mutating calls."""
+    _lock = threading.Lock()
+
+    def write(self, *a, **kw):
+        with self._lock:
+            return super().write(*a, **kw)
+
+    def edit(self, *a, **kw):
+        with self._lock:
+            return super().edit(*a, **kw)
+
+
+class Evidence(BaseModel):
+    line: int = Field(description="L<n> number in the notice; 0 = title/target")
+    quote: str = Field(description="exact phrase copied from that line")
+
+
+class Verdict(BaseModel):
+    decision: Literal["act", "hold", "silent"]
+    reason: str
+    evidence: list[Evidence] = []
+    hold_question: Optional[str] = None
+
+
+def make_model():
+    provider = os.getenv("PROVIDER", "openrouter")
+    if provider not in BASE_URL:
+        raise ValueError(f"unknown PROVIDER {provider!r}")
+    key = os.environ.get(KEY_VAR[provider])
+    if not key:
+        raise RuntimeError(f"{KEY_VAR[provider]} is not set")
+    from langchain_openai import ChatOpenAI
+    return ChatOpenAI(base_url=BASE_URL[provider], api_key=key,
+                      model=os.getenv("OPP_MODEL") or DEFAULT_MODEL[provider], temperature=0)
+
+
+def _inbox_md(event: dict, notice: dict, today: date) -> str:
+    lines = cite.notice_lines(notice)
+    end = notice.get("end") or ""
+    remind = (date.fromisoformat(end[:10]) - timedelta(days=3)).isoformat() if end else "(마감일 없음)"
+    out = [f"# {notice.get('title')}", "",
+           f"- notice_id: {notice['id']}", f"- 주최: {notice.get('organ')}", f"- 마감: {end}",
+           f"- 알림일(마감-3일): {remind}", f"- 오늘: {today.isoformat()}", f"- 링크: {notice.get('url')}"]
+    if event.get("type") == "correction":
+        out.append(f"- 정정 공지: {json.dumps(event.get('changes') or {}, ensure_ascii=False)}")
+    out += ["", "## 본문", f"L0: {lines[0]}"]
+    out += [f"L{n}: {t}" for n, t in sorted(lines.items()) if n]
+    return "\n".join(out) + "\n"
+
+
+class AgentSession:
+    """One Deep Agent plus the per-run state its tools read (profile, notices, history)."""
+
+    def __init__(self, profile: dict, notices: dict[str, dict], history: dict, workspace: str | Path,
+                 outbox: str | Path, today: date, model=None):
+        self.profile, self.notices, self.history, self.today = profile, notices, history, today
+        self.workspace, self.outbox = Path(workspace), Path(outbox)  # outbox stays outside the agent's file root
+        self.workspace.mkdir(parents=True, exist_ok=True)
+        (self.workspace / "profile.json").write_text(json.dumps(profile, ensure_ascii=False, indent=1), encoding="utf-8")
+        self.model = model or make_model()
+        self.handlers: dict[str, TraceHandler] = {}
+        self.approvals: dict[str, dict] = {}
+        self.agent = create_deep_agent(
+            self.model,
+            tools=[self._lookup_history(), self._check_eligibility(), self._submit_registration()],
+            system_prompt=PROMPT,
+            backend=SerialBackend(root_dir=self.workspace, virtual_mode=True),
+            interrupt_on={"submit_registration": {"allowed_decisions": ["approve", "reject"]}},
+            response_format=ToolStrategy(Verdict),
+            checkpointer=InMemorySaver(),
+        )
+
+    # tools are closures so the model only sees (query) / (notice_id) / (notice_id, summary)
+    def _lookup_history(self):
+        def lookup_history(query: str) -> str:
+            """Look up the owner's past decisions. query is a notice id or a title keyword.
+            Returns whether it was applied, rejected (with reason), already seen, or duplicates an earlier notice."""
+            out: dict = {}
+            if query in self.notices:
+                out["notice"] = history_mod.lookup(self.history, self.notices[query], notices_by_id=self.notices)
+            q = query.lower()
+            applied = set(self.history.get("applied") or [])
+            rejected = {r["id"]: r.get("reason") for r in self.history.get("rejected") or []}
+            matches = []
+            for nid in dict.fromkeys([*(self.history.get("seen") or []), *applied, *rejected]):
+                title = (self.notices.get(nid) or (self.history.get("seen_meta") or {}).get(nid) or {}).get("title", "")
+                if q in nid.lower() or (q and q in title.lower()):
+                    matches.append({"id": nid, "title": title, "applied": nid in applied, "rejected": rejected.get(nid)})
+            out["matches"] = matches
+            return json.dumps(out, ensure_ascii=False)
+        return lookup_history
+
+    def _check_eligibility(self):
+        def check_eligibility(notice_id: str) -> str:
+            """Check the notice against the owner's profile (age, region, student, on-site, fee).
+            Returns status eligible/ineligible/unclear and findings with line number and exact quote."""
+            n = self.notices.get(notice_id)
+            if n is None:
+                return json.dumps({"error": f"unknown notice_id {notice_id}"})
+            return json.dumps(eligibility.check(n, self.profile, today=self.today), ensure_ascii=False)
+        return check_eligibility
+
+    def _submit_registration(self):
+        def submit_registration(notice_id: str, summary: str) -> str:
+            """Submit the registration for notice_id (external action, needs the owner's approval).
+            summary is one or two sentences on what is being submitted."""
+            if notice_id not in self.notices:
+                return json.dumps({"error": f"unknown notice_id {notice_id}"})
+            self.outbox.mkdir(parents=True, exist_ok=True)
+            p = self.outbox / f"{notice_id}.json"
+            p.write_text(json.dumps({"notice_id": notice_id, "summary": summary, "mock": True}, ensure_ascii=False, indent=1),
+                         encoding="utf-8")
+            return json.dumps({"submitted": True, "outbox": p.name})
+        return submit_registration
+
+    def start(self, event: dict) -> dict:
+        """Run the agent on one escalated event. Returns the outcome dict (see _outcome)."""
+        notice = gate._apply_changes(self.notices[event["notice_id"]], event.get("changes"))[0] \
+            if event.get("type") == "correction" else self.notices[event["notice_id"]]
+        self.notices[notice["id"]] = notice  # tools see the corrected notice
+        inbox = self.workspace / "inbox"
+        inbox.mkdir(exist_ok=True)
+        (inbox / f"{event['event_id']}.md").write_text(_inbox_md(event, notice, self.today), encoding="utf-8")
+        thread = eid = event["event_id"]
+        self.handlers[thread] = TraceHandler()
+        msg = (f"event_id={eid} notice_id={notice['id']}\n"
+               f"공고: /inbox/{eid}.md, 출력 폴더: /out/{eid}/ (notice_id 가 아니라 event_id 로 쓴다). 판단하라.")
+        return self._run(thread, {"messages": [HumanMessage(msg)]})
+
+    def resume(self, event_id: str, decision: str, message: str | None = None) -> dict:
+        """Resume an interrupted run with approve|reject."""
+        d = {"type": decision}
+        if decision == "reject":
+            d["message"] = message or "사용자 거절"
+        self.approvals[event_id] = d  # a rejected tool never starts, so the trace callback cannot see it
+        return self._run(event_id, Command(resume={"decisions": [d]}))
+
+    def _run(self, thread: str, payload) -> dict:
+        h = self.handlers[thread]
+        cfg = {"configurable": {"thread_id": thread}, "callbacks": [h], "recursion_limit": 60}
+        res = self.agent.invoke(payload, cfg)
+        intr = res.get("__interrupt__")
+        action = None
+        if intr:
+            req = intr[0].value["action_requests"][0]
+            action = {"name": req["name"], "args": req["args"]}
+        v = res.get("structured_response")
+        out_dir = self.workspace / "out" / thread
+        return {
+            "event_id": thread, "interrupt": action,
+            "verdict": v.model_dump() if v else None,
+            "approval": self.approvals.get(thread), "tool_calls": h.tool_calls, "usage": h.usage,
+            "files_written": sorted(p.relative_to(self.workspace).as_posix() for p in out_dir.glob("*")) if out_dir.exists() else [],
+        }
+
+
+def smoke(notice_ids: list[str], profile_path: Path, workdir: Path) -> int:
+    """Live run on fixture notices through the real model. Approves any submit to the throwaway outbox."""
+    profile = json.loads(Path(profile_path).read_text(encoding="utf-8"))
+    notices = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in (ROOT / "data" / "notices").glob("*.json")}
+    today = date(2026, 12, 7)
+    sess = AgentSession(profile, notices, history_mod.load(ROOT / "data" / "history_seed.json"),
+                        workdir / "workspace", workdir / "outbox", today)
+    bad = 0
+    for i, nid in enumerate(notice_ids, 1):
+        ev = {"event_id": f"smoke-{i}", "type": "new", "notice_id": nid}
+        r = sess.start(ev)
+        if r["interrupt"]:
+            print(f"[{nid}] interrupt -> {r['interrupt']['name']} {json.dumps(r['interrupt']['args'], ensure_ascii=False)[:160]}")
+            r = sess.resume(ev["event_id"], "approve")
+        v = r["verdict"]
+        print(f"[{nid}] verdict={v and v['decision']} reason={v and v['reason'][:120]!r}")
+        print(f"  tools={[c['name'] for c in r['tool_calls']]} files={r['files_written']} usage={r['usage']}")
+        if not any(c["name"] == "check_eligibility" for c in r["tool_calls"]) or v is None:
+            bad += 1
+        draft = workdir / "workspace" / "out" / ev["event_id"] / "draft.md"
+        if v and draft.exists():
+            probs = cite.validate(draft.read_text(encoding="utf-8"), cite.notice_lines(notices[nid]), v["evidence"])
+            print(f"  cite problems: {probs or 'none'}")
+            bad += bool(probs)
+    return 1 if bad else 0
+
+
+def _load_env() -> None:
+    p = ROOT / ".env"
+    if p.exists():
+        for ln in p.read_text(encoding="utf-8").splitlines():
+            k, sep, v = ln.partition("=")
+            if sep and v.strip() and not k.startswith("#"):
+                os.environ.setdefault(k.strip(), v.strip())
+
+
+if __name__ == "__main__":
+    _load_env()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--smoke", nargs="+", metavar="NOTICE_ID", required=True)
+    ap.add_argument("--profile", default=str(ROOT / "data" / "profile.json"))
+    ap.add_argument("--workdir", default=str(ROOT / ".scratch" / "smoke"))
+    a = ap.parse_args()
+    raise SystemExit(smoke(a.smoke, Path(a.profile), Path(a.workdir)))

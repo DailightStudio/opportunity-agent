@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 workspace/
 records/*.local.jsonl
+.scratch/
+outbox/
