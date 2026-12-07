@@ -1,0 +1,10 @@
+{
+  "name": "Owner",
+  "age": 35,
+  "region": "서울",
+  "student": false,
+  "has_business": true,
+  "role": "1인 개발자 (개인사업자)",
+  "topics": ["AI", "앱", "게임", "app", "game"],
+  "onsite_ok": false
+}
