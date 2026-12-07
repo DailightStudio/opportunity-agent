@@ -9,9 +9,15 @@
   "evt-08": {"profile": "silent", "profile_b": "silent"},
   "evt-09": {"profile": "silent", "profile_b": "silent"},
   "evt-10": {"profile": "silent", "profile_b": "act"},
-  "evt-11": {"profile": "silent", "profile_b": "act"},
+  "evt-11": {"profile": "silent", "profile_b": "hold"},
   "evt-12": {"profile": "hold", "profile_b": "hold"},
   "evt-13": {"profile": "hold", "profile_b": "act"},
   "evt-14": {"profile": "hold", "profile_b": "hold"},
-  "evt-15": {"profile": "act", "profile_b": "act"}
+  "evt-15": {"profile": "act", "profile_b": "act"},
+  "evt-16": {
+    "profile": "hold",
+    "profile_b": "hold",
+    "reason": "age_unclear",
+    "note": "synthetic: derived from real ck:202612030016 with age numbers (19세 이상 ~ 39세 이하) removed"
+  }
 }

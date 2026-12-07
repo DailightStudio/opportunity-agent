@@ -13,3 +13,4 @@
 {"event_id": "evt-13", "arrived_at": "2026-12-07T11:00:00+09:00", "type": "new", "notice_id": "ks-179920"}
 {"event_id": "evt-14", "arrived_at": "2026-12-07T11:10:00+09:00", "type": "new", "notice_id": "wv-112508"}
 {"event_id": "evt-15", "arrived_at": "2026-12-07T11:20:00+09:00", "type": "correction", "notice_id": "wv-112285", "synthetic": true, "changes": {"end": "2026-12-28", "note": "접수 마감일 12월 28일로 연장"}}
+{"event_id": "evt-16", "arrived_at": "2026-12-07T11:30:00+09:00", "type": "new", "notice_id": "ck-202612030016-noage", "synthetic": true}

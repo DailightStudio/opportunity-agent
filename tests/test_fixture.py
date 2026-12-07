@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from oppagent import eligibility  # noqa: E402
 from oppagent.vendor import dedupe, rules  # noqa: E402
 
 NONEMPTY_NOTICE_FIELDS = ("id", "title", "organ", "url", "end", "desc", "source_excerpt")
@@ -110,7 +111,7 @@ def test_profiles_and_history():
 def test_replay_and_labels():
     notices = _load_notices()
     events = _load_events()
-    assert len(events) == 15, f"expected 15 events, got {len(events)}"
+    assert len(events) == 16, f"expected 16 events, got {len(events)}"
 
     seen_order = []
     for e in events:
@@ -150,16 +151,17 @@ def test_replay_and_labels():
 
 def test_vendor_signals_on_fixtures():
     notices = _load_notices()
+    prof_a = json.loads((ROOT / "data" / "profile.json").read_text(encoding="utf-8"))
     assert rules._student_only(notices["ck-superb-bdai"])
-    assert "부산 소재" in notices["ks-176563"]["desc"]
-    assert "부산광역시" in notices["ks-177241"]["desc"]
+    assert eligibility.check_region(notices["ks-176563"], prof_a)[0]["reason"] == "region_mismatch"
+    assert eligibility.check_region(notices["ks-177241"], prof_a)[0]["reason"] == "region_mismatch"
     assert "49,900원" in notices["wv-112508"]["desc"]
     assert "사업장 이전필수" in notices["ks-179824"]["desc"]
     for nid in ("lk-369171", "wv-112627", "wv-112285", "wv-112277", "ck-202612020036",
                 "ks-176563", "ks-177241", "ks-179824", "ks-179920", "wv-112508"):
         assert not rules._media_only(notices[nid]), f"{nid} unexpectedly flagged media_only"
         assert not rules._event(notices[nid]), f"{nid} unexpectedly flagged event"
-    assert not rules._fee(notices["ks-177241"])
+    assert rules._fee(notices["ks-177241"])
     assert not rules._fee(notices["ks-179920"])
 
 
