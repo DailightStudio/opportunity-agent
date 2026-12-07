@@ -224,6 +224,31 @@ def test_serial_backend_parallel_writes():
         assert not errs and len(list(Path(tmp, "out").glob("*/*.txt"))) == 60
 
 
+def test_ics_is_written_with_crlf():
+    # root cause: the model writes LF and the backend stored it as-is; RFC 5545 requires CRLF
+    from oppagent.agent import SerialBackend
+    with tempfile.TemporaryDirectory() as tmp:
+        b = SerialBackend(root_dir=tmp, virtual_mode=True)
+        b.write("/out/e/event.ics", "BEGIN:VCALENDAR\nEND:VCALENDAR\r\n")
+        b.write("/out/e/draft.md", "a\nb\n")
+        assert Path(tmp, "out/e/event.ics").read_bytes() == b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"
+        assert Path(tmp, "out/e/draft.md").read_bytes() == b"a\nb\n"
+
+
+def test_default_model_follows_provider_when_opp_model_unset(monkeypatch):
+    # root cause: .env.example shipped an OpenRouter-format OPP_MODEL, so PROVIDER=deepseek sent "deepseek/..." to api.deepseek.com
+    from oppagent.agent import DEFAULT_MODEL, make_model
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
+    for provider in DEFAULT_MODEL:
+        monkeypatch.setenv("PROVIDER", provider)
+        for unset in ("", None):  # an empty `OPP_MODEL=` line counts as unset
+            monkeypatch.delenv("OPP_MODEL", raising=False) if unset is None else monkeypatch.setenv("OPP_MODEL", unset)
+            assert make_model().model_name == DEFAULT_MODEL[provider]
+    monkeypatch.setenv("OPP_MODEL", "x/y")
+    assert make_model().model_name == "x/y"
+
+
 if __name__ == "__main__":
     for k, f in list(globals().items()):
         if k.startswith("test_"):

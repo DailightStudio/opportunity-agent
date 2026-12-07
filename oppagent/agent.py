@@ -59,9 +59,11 @@ class SerialBackend(FilesystemBackend):
     'outside root directory'). Serialize the mutating calls."""
     _lock = threading.Lock()
 
-    def write(self, *a, **kw):
+    def write(self, file_path, content, *a, **kw):
+        if str(file_path).lower().endswith(".ics"):  # RFC 5545 line breaks are CRLF; the model writes LF
+            content = content.replace("\r\n", "\n").replace("\n", "\r\n")
         with self._lock:
-            return super().write(*a, **kw)
+            return super().write(file_path, content, *a, **kw)
 
     def edit(self, *a, **kw):
         with self._lock:
