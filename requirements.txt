@@ -1,3 +1,4 @@
 deepagents==0.7.46
 langchain-openai==1.8.7
 langgraph==1.2.25
+pytest==9.2.0
