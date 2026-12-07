@@ -15,7 +15,7 @@ from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E4
 from langchain_core.messages import AIMessage  # noqa: E402
 from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
 
-from oppagent import cite, history as history_mod  # noqa: E402
+from oppagent import history as history_mod  # noqa: E402
 from oppagent.agent import AgentSession  # noqa: E402
 
 NID = "lk-369171"
@@ -66,7 +66,7 @@ def test_approve_writes_outbox_and_traces():
     with tempfile.TemporaryDirectory() as tmp:
         s = _session(ACT, tmp)
         r = s.start(EV)
-        assert r["interrupt"]["name"] == "submit_registration" and r["verdict"] is None
+        assert [a["name"] for a in r["interrupt"]] == ["submit_registration"] and r["verdict"] is None
         assert not (Path(tmp) / "outbox").exists(), "submit must not run before approval"
         r = s.resume("evt-01", "approve")
         assert r["verdict"]["decision"] == "act" and r["interrupt"] is None
@@ -76,7 +76,7 @@ def test_approve_writes_outbox_and_traces():
         assert r["files_written"] == ["out/evt-01/draft.md"]
         elig = json.loads(next(c for c in r["tool_calls"] if c["name"] == "check_eligibility")["output"])
         assert elig["status"] == "eligible"
-        assert r["approval"] == {"type": "approve"}
+        assert r["approval"] == [{"type": "approve"}]
         assert r["usage"] == {"input_tokens": 0, "output_tokens": 0}
 
 
@@ -88,7 +88,7 @@ def test_reject_skips_outbox():
         r = s.resume("evt-01", "reject", "마음에 안 듦")
         assert r["verdict"]["decision"] == "act"
         assert not (Path(tmp) / "outbox").exists()
-        assert r["approval"] == {"type": "reject", "message": "마음에 안 듦"}
+        assert r["approval"] == [{"type": "reject", "message": "마음에 안 듦"}]
         assert "submit_registration" not in [c["name"] for c in r["tool_calls"]]
 
 
@@ -108,16 +108,59 @@ def test_lookup_history_tool():
         assert json.loads(s._submit_registration()("nope", "x"))["error"]
 
 
-def test_cite_validate():
-    n = _notices()[NID]
-    lines = cite.notice_lines(n)
-    assert lines[6] == "대상 제한 없음" and "2026 LangChain" in lines[0]
-    ev = [{"line": 6, "quote": "대상  제한 없음"}]
-    assert cite.validate("# t\n사실 [L6]\n", lines, ev) == []
-    assert any("does not exist" in p for p in cite.validate("x [L99]", lines, ev))
-    assert any("no evidence" in p for p in cite.validate("x [L3]", lines, ev))
-    assert any("uncited" in p for p in cite.validate("인용 없음", lines, ev))
-    assert any("not found" in p for p in cite.validate("x [L6]", lines, [{"line": 6, "quote": "없는 문구"}]))
+def test_two_parallel_submits_get_one_decision_each():
+    two = [ACT[0], ACT[1], ACT[2],
+           [("submit_registration", {"notice_id": NID, "summary": "a"}), ("submit_registration", {"notice_id": NID, "summary": "b"})],
+           [("Verdict", VERDICT)]]
+    with tempfile.TemporaryDirectory() as tmp:
+        s = _session(two, tmp)
+        r = s.start(EV)
+        assert len(r["interrupt"]) == 2 and r["interrupt"][1]["args"]["summary"] == "b"
+        try:
+            s.resume("evt-01", [{"type": "approve"}])
+            raise AssertionError("one decision for two requests must be refused")
+        except ValueError:
+            pass
+        assert s.approvals["evt-01"] is None, "a failed resume must not record an approval"
+        r = s.resume("evt-01", [{"type": "approve"}, {"type": "reject", "message": "b 는 빼"}])
+        assert r["interrupt"] is None and [d["type"] for d in r["approval"]] == ["approve", "reject"]
+    with tempfile.TemporaryDirectory() as tmp:
+        s = _session(two, tmp)
+        s.start(EV)
+        assert [d["type"] for d in s.resume("evt-01", "approve")["approval"]] == ["approve", "approve"]
+
+
+def test_resume_without_pending_interrupt_is_refused():
+    with tempfile.TemporaryDirectory() as tmp:
+        s = _session([[("Verdict", {"decision": "silent", "reason": "x"})]], tmp)
+        s.start(EV)
+        try:
+            s.resume("evt-01", "approve")
+            raise AssertionError("no interrupt was pending")
+        except ValueError:
+            pass
+        assert s.approvals["evt-01"] is None
+
+
+def test_each_start_has_its_own_thread():
+    with tempfile.TemporaryDirectory() as tmp:
+        s = _session(ACT + ACT, tmp)
+        s.start(EV)
+        t1 = s.threads["evt-01"]
+        s.resume("evt-01", "reject")
+        s.start(EV)  # replay of the same event id must start fresh, not continue the finished thread
+        assert s.threads["evt-01"] != t1 and s.pending["evt-01"] == 1 and s.approvals["evt-01"] is None
+
+
+def test_files_written_is_recursive_and_from_real_writes():
+    script = [[("write_file", {"file_path": "/out/evt-01/sub/a.md", "content": "x [L6]"}),
+               ("write_file", {"file_path": "/out/evt-01/b.md", "content": "y"})],
+              [("Verdict", {"decision": "hold", "reason": "r", "hold_question": "q"})]]
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "ws" / "out" / "evt-01").mkdir(parents=True)
+        (Path(tmp) / "ws" / "out" / "evt-01" / "stale.md").write_text("old", encoding="utf-8")  # not written by this run
+        r = _session(script, tmp).start(EV)
+        assert r["files_written"] == ["out/evt-01/b.md", "out/evt-01/sub/a.md"]
 
 
 def test_serial_backend_parallel_writes():

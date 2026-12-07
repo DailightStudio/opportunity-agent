@@ -7,6 +7,7 @@ from datetime import date, timedelta
 import json
 import os
 import threading
+import uuid
 from pathlib import Path
 from typing import Literal, Optional
 
@@ -110,8 +111,12 @@ class AgentSession:
         self.workspace.mkdir(parents=True, exist_ok=True)
         (self.workspace / "profile.json").write_text(json.dumps(profile, ensure_ascii=False, indent=1), encoding="utf-8")
         self.model = model or make_model()
+        self.run_id = uuid.uuid4().hex[:8]
+        self._n = 0
+        self.threads: dict[str, str] = {}
         self.handlers: dict[str, TraceHandler] = {}
-        self.approvals: dict[str, dict] = {}
+        self.pending: dict[str, int] = {}
+        self.approvals: dict[str, list | None] = {}
         self.agent = create_deep_agent(
             self.model,
             tools=[self._lookup_history(), self._check_eligibility(), self._submit_registration()],
@@ -166,43 +171,51 @@ class AgentSession:
         return submit_registration
 
     def start(self, event: dict) -> dict:
-        """Run the agent on one escalated event. Returns the outcome dict (see _outcome)."""
-        notice = gate._apply_changes(self.notices[event["notice_id"]], event.get("changes"))[0] \
-            if event.get("type") == "correction" else self.notices[event["notice_id"]]
+        """Run the agent on one escalated event. Returns the outcome dict (see _run).
+        Each start gets its own thread id (run_id:event_id:n), so replaying an event never resumes an older run."""
+        notice = gate._apply_changes(self.notices[event["notice_id"]], event.get("changes"))[0]             if event.get("type") == "correction" else self.notices[event["notice_id"]]
         self.notices[notice["id"]] = notice  # tools see the corrected notice
         inbox = self.workspace / "inbox"
         inbox.mkdir(exist_ok=True)
-        (inbox / f"{event['event_id']}.md").write_text(_inbox_md(event, notice, self.today), encoding="utf-8")
-        thread = eid = event["event_id"]
-        self.handlers[thread] = TraceHandler()
+        eid = event["event_id"]
+        (inbox / f"{eid}.md").write_text(_inbox_md(event, notice, self.today), encoding="utf-8")
+        self._n += 1
+        self.threads[eid] = f"{self.run_id}:{eid}:{self._n}"
+        self.handlers[eid], self.pending[eid], self.approvals[eid] = TraceHandler(), 0, None
         msg = (f"event_id={eid} notice_id={notice['id']}\n"
                f"공고: /inbox/{eid}.md, 출력 폴더: /out/{eid}/ (notice_id 가 아니라 event_id 로 쓴다). 판단하라.")
-        return self._run(thread, {"messages": [HumanMessage(msg)]})
+        return self._run(eid, {"messages": [HumanMessage(msg)]})
 
-    def resume(self, event_id: str, decision: str, message: str | None = None) -> dict:
-        """Resume an interrupted run with approve|reject."""
-        d = {"type": decision}
-        if decision == "reject":
-            d["message"] = message or "사용자 거절"
-        self.approvals[event_id] = d  # a rejected tool never starts, so the trace callback cannot see it
-        return self._run(event_id, Command(resume={"decisions": [d]}))
+    def resume(self, event_id: str, decision: str | list[dict], message: str | None = None) -> dict:
+        """Resume an interrupted run. `decision` is "approve"|"reject" applied to every pending request, or one
+        {"type", "message"?} dict per request. The approval is recorded only after the resume succeeded."""
+        n = self.pending.get(event_id, 0)
+        if not n:
+            raise ValueError(f"no pending approval for {event_id}")
+        if isinstance(decision, str):
+            decision = [{"type": decision, **({"message": message or "사용자 거절"} if decision == "reject" else {})}] * n
+        if len(decision) != n:
+            raise ValueError(f"{n} pending requests but {len(decision)} decisions")
+        res = self._run(event_id, Command(resume={"decisions": list(decision)}))
+        self.approvals[event_id] = list(decision)  # a rejected tool never starts, so the trace callback cannot see it
+        res["approval"] = self.approvals[event_id]
+        return res
 
-    def _run(self, thread: str, payload) -> dict:
-        h = self.handlers[thread]
-        cfg = {"configurable": {"thread_id": thread}, "callbacks": [h], "recursion_limit": 60}
+    def _run(self, eid: str, payload) -> dict:
+        h = self.handlers[eid]
+        cfg = {"configurable": {"thread_id": self.threads[eid]}, "callbacks": [h], "recursion_limit": 60}
         res = self.agent.invoke(payload, cfg)
         intr = res.get("__interrupt__")
-        action = None
-        if intr:
-            req = intr[0].value["action_requests"][0]
-            action = {"name": req["name"], "args": req["args"]}
+        actions = [{"name": r["name"], "args": r["args"]} for r in intr[0].value["action_requests"]] if intr else None
+        self.pending[eid] = len(actions or [])
         v = res.get("structured_response")
-        out_dir = self.workspace / "out" / thread
+        written = {c["args"]["file_path"] for c in h.tool_calls
+                   if c["name"] in ("write_file", "edit_file") and isinstance(c["args"], dict) and c["args"].get("file_path")}
         return {
-            "event_id": thread, "interrupt": action,
+            "event_id": eid, "interrupt": actions,  # list of every pending {name, args}, or None
             "verdict": v.model_dump() if v else None,
-            "approval": self.approvals.get(thread), "tool_calls": h.tool_calls, "usage": h.usage,
-            "files_written": sorted(p.relative_to(self.workspace).as_posix() for p in out_dir.glob("*")) if out_dir.exists() else [],
+            "approval": self.approvals.get(eid), "tool_calls": h.tool_calls, "usage": h.usage,
+            "files_written": sorted(w.lstrip("/") for w in written if (self.workspace / w.lstrip("/")).is_file()),
         }
 
 
@@ -217,19 +230,21 @@ def smoke(notice_ids: list[str], profile_path: Path, workdir: Path) -> int:
     for i, nid in enumerate(notice_ids, 1):
         ev = {"event_id": f"smoke-{i}", "type": "new", "notice_id": nid}
         r = sess.start(ev)
-        if r["interrupt"]:
-            print(f"[{nid}] interrupt -> {r['interrupt']['name']} {json.dumps(r['interrupt']['args'], ensure_ascii=False)[:160]}")
+        while r["interrupt"]:
+            for act in r["interrupt"]:
+                print(f"[{nid}] interrupt -> {act['name']} {json.dumps(act['args'], ensure_ascii=False)[:160]}")
             r = sess.resume(ev["event_id"], "approve")
         v = r["verdict"]
         print(f"[{nid}] verdict={v and v['decision']} reason={v and v['reason'][:120]!r}")
         print(f"  tools={[c['name'] for c in r['tool_calls']]} files={r['files_written']} usage={r['usage']}")
         if not any(c["name"] == "check_eligibility" for c in r["tool_calls"]) or v is None:
             bad += 1
-        draft = workdir / "workspace" / "out" / ev["event_id"] / "draft.md"
-        if v and draft.exists():
-            probs = cite.validate(draft.read_text(encoding="utf-8"), cite.notice_lines(notices[nid]), v["evidence"])
-            print(f"  cite problems: {probs or 'none'}")
-            bad += bool(probs)
+        if v and v["decision"] == "act":
+            for name in ("draft.md", "checklist.md"):
+                f = workdir / "workspace" / "out" / ev["event_id"] / name
+                probs = cite.validate(f.read_text(encoding="utf-8"), cite.notice_lines(notices[nid]), v["evidence"])                     if f.exists() else [f"{name} missing"]
+                print(f"  {name} cite problems: {probs or 'none'}")
+                bad += bool(probs)
     return 1 if bad else 0
 
 

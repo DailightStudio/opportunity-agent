@@ -71,17 +71,19 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                     sess = make_session(profile, notices, history, agent_dir, outbox, today)
                 rec["model"] = _model_name(sess)
                 r = sess.start(ev)
-                approval = None
+                ds: list[dict] = []  # one owner decision per pending request, across resumes
                 for _ in range(MAX_RESUMES):
                     if not r["interrupt"]:
                         break
                     rec["guard_override"] = guard("act", g)  # at the interrupt the model has already chosen to act
-                    if rec["guard_override"]:
-                        decision, reason = "reject", rec["guard_override"]
-                    else:
-                        decision, reason = approve(ev, r["interrupt"], agent_dir / "out" / ev["event_id"])
-                    approval = {"type": decision, **({"message": reason} if decision == "reject" else {})}
-                    r = sess.resume(ev["event_id"], decision, reason)
+                    new = []
+                    for action in r["interrupt"]:
+                        decision, reason = ("reject", rec["guard_override"]) if rec["guard_override"] else \
+                            approve(ev, action, agent_dir / "out" / ev["event_id"])
+                        new.append({"type": decision, **({"message": reason} if decision == "reject" else {})})
+                    ds += new
+                    r = sess.resume(ev["event_id"], new)
+                approval = (ds[0] if len(ds) == 1 else ds) or None
                 if r["interrupt"] or r["verdict"] is None:
                     raise RuntimeError("agent did not finish (still interrupted or no verdict)")
                 v = r["verdict"]
@@ -93,13 +95,13 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                 elif v["decision"] == "act":
                     if approval is None:
                         rec["final_action"] = "act_no_submit"
-                    elif approval["type"] == "approve":
+                    elif any(d["type"] == "approve" for d in ds):
                         rec["final_action"] = "act_submitted"
                         if nid not in history["applied"]:
                             history["applied"].append(nid)
                     else:
                         rec["final_action"] = "act_rejected"
-                        history["rejected"].append({"id": nid, "reason": approval["message"], "at": today.isoformat()})
+                        history["rejected"].append({"id": nid, "reason": ds[0]["message"], "at": today.isoformat()})
                     rec["reason"] = v["reason"]
                 elif v["decision"] == "hold":
                     q = v.get("hold_question") or v["reason"]

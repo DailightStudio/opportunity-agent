@@ -6,6 +6,7 @@ import re
 
 _CITE = re.compile(r"\[L(\d+)\]")
 _LINE = re.compile(r"^L(\d+):\s*(.*)$")
+MIN_QUOTE = 4  # a 1-3 char quote ("" or "a") matches almost any line; shorter is accepted only when it is the whole line
 
 
 def notice_lines(notice: dict) -> dict[int, str]:
@@ -35,6 +36,8 @@ def validate(draft: str, lines: dict[int, str], evidence: list[dict]) -> list[st
             problems.append(f"evidence line L{n} does not exist")
         elif q not in _norm(lines[n]):
             problems.append(f"evidence quote not found in L{n}: {q!r}")
+        elif len(q) < MIN_QUOTE and q != _norm(lines[n]):
+            problems.append(f"evidence quote too short in L{n}: {q!r}")
     cited = {int(n) for n in _CITE.findall(draft)}
     for n in sorted(cited):
         if n not in lines:

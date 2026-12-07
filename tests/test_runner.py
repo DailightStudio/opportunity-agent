@@ -37,7 +37,7 @@ class StubSession:
         out = {"event_id": ev["event_id"], "interrupt": None, "verdict": None, "approval": None,
                "tool_calls": [], "usage": {"input_tokens": 1, "output_tokens": 1}, "files_written": []}
         if d == "act":
-            out["interrupt"] = {"name": "submit_registration", "args": {"notice_id": ev["notice_id"], "summary": "s"}}
+            out["interrupt"] = [{"name": "submit_registration", "args": {"notice_id": ev["notice_id"], "summary": "s"}}]
         else:
             out["verdict"] = {"decision": d, "reason": "r", "evidence": [], "hold_question": "q?" if d == "hold" else None}
         return out
@@ -63,7 +63,7 @@ def test_reject_is_remembered_and_replay_is_silent():
         recs, hist, stub = _run(tmp, ev, runner.auto_approve("n"))
         assert recs[0]["final_action"] == "act_rejected" and recs[0]["approval"] == {"type": "reject", "message": "사용자 거절"}
         assert hist["rejected"][-1]["id"] == "lk-369171" and hist["rejected"][-1]["reason"] == "사용자 거절"
-        assert stub.resumed == [("evt-01", "reject", "사용자 거절")]
+        assert stub.resumed == [("evt-01", [{"type": "reject", "message": "사용자 거절"}], None)]
         recs, _, stub2 = _run(tmp, ev, runner.auto_approve("y"), keep=True)  # saved history reloaded
         assert recs[0]["final_action"] == "silent" and recs[0]["reason"].startswith("rejected_before")
         assert stub2.started == []
