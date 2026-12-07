@@ -85,7 +85,7 @@ def test_notices_and_snapshot():
 def test_privacy():
     for folder in ("data", "events", "eval"):
         for p in (ROOT / folder).rglob("*"):
-            if p.is_file():
+            if p.is_file() and "__pycache__" not in p.parts:
                 txt = p.read_text(encoding="utf-8")
                 m = PII_RE.search(txt)
                 assert not m, f"PII pattern {m.group(0)!r} found in {p}"
