@@ -119,9 +119,26 @@ def test_gate_edge_cases():
     assert res_noop["verdict"] == "silent" and res_noop["reason"] == "correction without impact"
 
 
+def test_material_correction_on_applied_notice_escalates():
+    prof_a, _, hist_seed, notices, _, _ = _load_fixtures()
+    hist = history_mod.load(ROOT / "data" / "history_seed.json")
+    hist["applied"].append("wv-112285")  # evt-03 was submitted before the correction arrives
+    n = notices["wv-112285"]
+    mat = {"type": "correction", "notice_id": n["id"], "changes": {"end": "2026-12-28"}}
+    res = gate.decide(mat, n, prof_a, hist, TODAY)
+    assert res["verdict"] == "escalate", res
+    # a correction that changes nothing material stays silent
+    for ch, why in (({"note": "오타 수정"}, "correction without impact"), ({"title": n["title"] + " (정정)"}, "already_applied")):
+        res = gate.decide({"type": "correction", "notice_id": n["id"], "changes": ch}, n, prof_a, hist, TODAY)
+        assert res["verdict"] == "silent" and res["reason"] == why, res
+    # a plain new event for an applied notice is still silent
+    assert gate.decide({"type": "new", "notice_id": n["id"]}, n, prof_a, hist, TODAY)["reason"] == "already_applied"
+
+
 if __name__ == "__main__":
     test_history_atomic_save_and_lookup()
     test_gate_matches_all_fixture_labels()
     test_age_flip_gate_behavior()
     test_gate_edge_cases()
+    test_material_correction_on_applied_notice_escalates()
     print("test_gate: all passed")

@@ -10,6 +10,7 @@ from oppagent import history as history_mod
 from oppagent.vendor import rules
 
 _DECISION_FIELDS = ("title", "organ", "fields", "target", "end", "desc", "price")
+_MATERIAL_FIELDS = ("target", "end", "desc", "price")  # eligibility, deadline, format/details, fee
 
 
 def _parse_date(val: str | date) -> date:
@@ -62,7 +63,14 @@ def decide(
     elig = eligibility.check(eff_notice, profile, today=today_dt)
     hist = history_mod.lookup(history, eff_notice, notices_by_id=notices_by_id)
 
-    if hist["applied"]:
+    material = False
+    if is_correction:
+        if not has_impact:
+            return {"verdict": "silent", "reason": "correction without impact", "eligibility": elig}
+        material = any(k in event["changes"] and event["changes"][k] != notice.get(k) for k in _MATERIAL_FIELDS)
+
+    # A material correction to an applied notice (deadline/eligibility/fee/format) must reach the owner, not stay silent.
+    if hist["applied"] and not material:
         return {"verdict": "silent", "reason": "already_applied", "eligibility": elig}
 
     if hist["rejected"]:
@@ -73,8 +81,6 @@ def decide(
             return {"verdict": "silent", "reason": f"duplicate_of:{hist['duplicate_of']}", "eligibility": elig}
         if hist["seen"]:
             return {"verdict": "silent", "reason": "already_seen", "eligibility": elig}
-    elif not has_impact:
-        return {"verdict": "silent", "reason": "correction without impact", "eligibility": elig}
 
     end_str = eff_notice.get("end") or ""
     if end_str:

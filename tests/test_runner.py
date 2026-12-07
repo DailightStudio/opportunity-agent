@@ -83,10 +83,7 @@ def test_full_replay_one_record_each_and_silent_never_calls_agent():
         for eid, r in by.items():
             lab = LABELS[eid]["profile"]
             want = "act_submitted" if lab == "act" else lab
-            if eid == "evt-15":  # correction of an item evt-03 already submitted: gate says already_applied
-                assert r["final_action"] == "silent" and r["reason"] == "already_applied"
-            else:
-                assert r["final_action"] == want, (eid, r["final_action"])
+            assert r["final_action"] == want, (eid, r["final_action"])  # evt-15: material correction on applied evt-03 escalates
         assert {"lk-369171", "wv-112285"} <= set(hist["applied"])
         assert {p["id"] for p in hist["pending_hold"]} >= {"ks-179824", "ck-202612030016-noage"}
         assert all(e["notice_id"] in hist["seen"] for e in EVENTS)
