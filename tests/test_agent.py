@@ -233,6 +233,25 @@ def test_ics_is_written_with_crlf():
         b.write("/out/e/draft.md", "a\nb\n")
         assert Path(tmp, "out/e/event.ics").read_bytes() == b"BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n"
         assert Path(tmp, "out/e/draft.md").read_bytes() == b"a\nb\n"
+        r = b.edit("/out/e/event.ics", "END:VCALENDAR", "X-NOTE:edited\nEND:VCALENDAR")  # the model edits with LF too
+        assert not r.error and Path(tmp, "out/e/event.ics").read_bytes() == b"BEGIN:VCALENDAR\r\nX-NOTE:edited\r\nEND:VCALENDAR\r\n"
+
+
+def test_ics_has_uid_dtstamp_and_75_octet_folds_deterministically():
+    from oppagent.agent import SerialBackend
+    ics = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:" + "한" * 60 + "\nDTSTART;VALUE=DATE:20261217\nEND:VEVENT\nEND:VCALENDAR\n"
+    outs = []
+    for _ in range(2):  # two separate dirs, same path + date -> identical bytes
+        with tempfile.TemporaryDirectory() as tmp:
+            b = SerialBackend(root_dir=tmp, virtual_mode=True, today=date(2026, 12, 7))
+            b.write("/out/e/event.ics", ics)
+            outs.append(Path(tmp, "out/e/event.ics").read_bytes())
+    assert outs[0] == outs[1]
+    raw = outs[0].decode("utf-8")
+    assert raw.count("UID:") == 1 and "DTSTAMP:20261207T000000Z\r\n" in raw and "\n" not in raw.replace("\r\n", "")
+    lines = raw.split("\r\n")[:-1]
+    assert max(len(ln.encode("utf-8")) for ln in lines) <= 75 and any(ln.startswith(" ") for ln in lines)
+    assert "".join(ln[1:] if ln.startswith(" ") else "\n" + ln for ln in lines).count("한" * 60) == 1  # unfolds losslessly
 
 
 def test_default_model_follows_provider_when_opp_model_unset(monkeypatch):
@@ -245,8 +264,28 @@ def test_default_model_follows_provider_when_opp_model_unset(monkeypatch):
         for unset in ("", None):  # an empty `OPP_MODEL=` line counts as unset
             monkeypatch.delenv("OPP_MODEL", raising=False) if unset is None else monkeypatch.setenv("OPP_MODEL", unset)
             assert make_model().model_name == DEFAULT_MODEL[provider]
+    monkeypatch.setenv("PROVIDER", "openrouter")
     monkeypatch.setenv("OPP_MODEL", "x/y")
     assert make_model().model_name == "x/y"
+
+
+def test_deepseek_rejects_openrouter_style_model_id(monkeypatch):
+    # root cause: an OpenRouter slug ("deepseek/deepseek-v4-flash") reaches api.deepseek.com, which answers 400 model-not-exist
+    import pytest
+    from oppagent.agent import make_model
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "k")
+    monkeypatch.setenv("PROVIDER", "deepseek")
+    monkeypatch.setenv("OPP_MODEL", "deepseek/deepseek-v4-flash")
+    with pytest.raises(ValueError, match="OpenRouter-style"):
+        make_model()
+
+
+def test_prompt_ties_act_verdict_to_submit():
+    # root cause: "결과가 나왔으면 곧바로 결정하고 Verdict 를 낸다" let deepseek end an act with a Verdict right after
+    # lookup_history, with no draft files and no submit_registration (records/01 evt-03, act_no_submit)
+    from oppagent.agent import PROMPT
+    assert "결정하고 Verdict 를 낸다" not in PROMPT
+    assert "act 면 아래 a~d 를 마친 뒤에만 Verdict" in PROMPT and "act 의 Verdict 는 d(submit_registration 호출) 뒤에만" in PROMPT
 
 
 if __name__ == "__main__":
