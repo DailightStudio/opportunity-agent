@@ -20,7 +20,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
-from oppagent import cite, eligibility, gate, history as history_mod
+from oppagent import cite, eligibility, history as history_mod
 from oppagent.trace import TraceHandler
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -204,8 +204,7 @@ class AgentSession:
     def start(self, event: dict) -> dict:
         """Run the agent on one escalated event. Returns the outcome dict (see _run).
         Each start gets its own thread id (run_id:event_id:n), so replaying an event never resumes an older run."""
-        notice = gate._apply_changes(self.notices[event["notice_id"]], event.get("changes"))[0]             if event.get("type") == "correction" else self.notices[event["notice_id"]]
-        self.notices[notice["id"]] = notice  # tools see the corrected notice
+        notice = self.notices[event["notice_id"]]  # the caller (runner) applies corrections to this dict before start
         inbox = self.workspace / "inbox"
         inbox.mkdir(exist_ok=True)
         eid = event["event_id"]

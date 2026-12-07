@@ -21,13 +21,13 @@ MAX_RESUMES = 3  # the prompt asks for one submit; this only stops a model that 
 DEFAULT_REJECT = "사용자 거절"
 
 
-def guard(decision: str, gate_res: dict, tool_calls: list[dict] | None = None) -> str | None:
+def guard(decision: str, gate_res: dict, tool_calls: list[dict] | None = None, nid: str | None = None) -> str | None:
     """Hard ineligibility wins over the model: an 'act' on a notice found ineligible is forced silent. Checks the gate's
-    result and the agent's own check_eligibility output (which sees the post-correction notice)."""
+    result and the agent's own check_eligibility output for THIS notice (checking a related notice proves nothing)."""
     if decision != "act":
         return None
     if (gate_res.get("eligibility") or {}).get("status") == "ineligible" or any(
-            c["name"] == "check_eligibility" and re.search(r'"status":\s*"ineligible"', str(c.get("output") or ""))
+            c["name"] == "check_eligibility" and (c.get("args") or {}).get("notice_id") == nid and re.search(r'"status":\s*"ineligible"', str(c.get("output") or ""))
             for c in tool_calls or []):
         return "guard_override: hard ineligible"
     return None
@@ -35,7 +35,7 @@ def guard(decision: str, gate_res: dict, tool_calls: list[dict] | None = None) -
 
 def _redact(text: str) -> str:
     """Error strings go into committed records: strip API keys (env values and sk-... shaped tokens)."""
-    for k in ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY"):
+    for k in ("OPENROUTER_API_KEY", "DEEPSEEK_API_KEY", "ANTHROPIC_API_KEY", "LANGSMITH_API_KEY"):
         if os.environ.get(k):
             text = text.replace(os.environ[k], "***")
     return re.sub(r"sk-[A-Za-z0-9_-]{8,}", "***", text)
@@ -73,7 +73,7 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
     A submit that really happened (sess.submitted) is recorded in history and the record right after the resume that
     ran it, so no later error can leave an outbox file the history does not know about."""
     hist_path, agent_dir, outbox = workdir / "history.json", workdir / "agent", workdir / "outbox"
-    notices = dict(notices)  # corrections are applied to this copy once, below; the caller's dict and the session's stay apart
+    notices = dict(notices)  # the runner is the only place corrections are applied; the session reads this dict by reference
     sess = None
     recs = []
     for ev in events:
@@ -86,27 +86,32 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
             nid = ev["notice_id"]
             g = gate.decide(ev, notices[nid], profile, history, today, notices_by_id=notices)
             rec["gate"] = g
+            if ev.get("type") == "correction":  # before the agent starts, so its tools see the corrected notice
+                notices[nid] = gate._apply_changes(notices[nid], ev.get("changes"))[0]
             if g["verdict"] == "silent":
                 rec.update(final_action="silent", reason=g["reason"])
             else:
                 if sess is None:
-                    sess = make_session(profile, dict(notices), history, agent_dir, outbox, today)
+                    sess = make_session(profile, notices, history, agent_dir, outbox, today)
                     n0 = 0
                 rec["model"] = _model_name(sess)
                 r = sess.start(ev)
                 for _ in range(MAX_RESUMES):
                     if not r["interrupt"]:
                         break
-                    guard_reason = guard("act", g, r["tool_calls"])  # at the interrupt the model has already chosen to act
+                    guard_reason = guard("act", g, r["tool_calls"], nid)  # at the interrupt the model has already chosen to act
                     rec["guard_override"] = rec["guard_override"] or guard_reason
-                    new = []
+                    new, approved_now = [], False
                     for action in r["interrupt"]:
                         if guard_reason:
                             decision, reason = "reject", guard_reason
                         elif (action["args"] or {}).get("notice_id") != nid:
                             decision, reason = "reject", f"notice_id 는 {nid} 여야 함 (event_id 가 아님)"
+                        elif nid in sess.submitted[n0:] or approved_now:  # a notice is submitted once per event
+                            decision, reason = "reject", "이미 제출됨"
                         else:
                             decision, reason = approve(ev, action, agent_dir / "out" / ev["event_id"])
+                            approved_now = approved_now or decision == "approve"
                             owner_ds.append({"type": decision})
                             owner_ds[-1].update({"message": reason} if decision == "reject" else {})
                         new.append({"type": decision, **({"message": reason} if decision == "reject" else {})})
@@ -125,7 +130,7 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                 v = r["verdict"]
                 rec.update(verdict=v, tool_calls=r["tool_calls"], usage=r["usage"], files_written=r["files_written"])
                 if not rec["submitted"]:
-                    rec["guard_override"] = rec["guard_override"] or guard(v["decision"], g, r["tool_calls"])
+                    rec["guard_override"] = rec["guard_override"] or guard(v["decision"], g, r["tool_calls"], nid)
                 if rec["submitted"]:  # an approved submit that ran is the outcome, whatever the model's verdict says
                     rec.update(final_action="act_submitted", reason=v["reason"])
                     if v["decision"] != "act":
@@ -146,8 +151,6 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                     history["pending_hold"].append({"id": nid, "question": q, "at": today.isoformat()})
                 else:
                     rec.update(final_action="silent", reason=v["reason"])
-            if ev.get("type") == "correction":
-                notices[nid] = gate._apply_changes(notices[nid], ev.get("changes"))[0]
             history_mod.mark_seen(history, notices[nid])
             history_mod.save(hist_path, history)
         except Exception as e:  # one bad event must not stop the replay; no seen/hold change for it

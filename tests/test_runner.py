@@ -171,9 +171,11 @@ def test_wrong_notice_id_is_rejected_not_applied():
 
 def test_guard_checks_agent_eligibility_output():
     out = '{"status": "ineligible", "findings": []}'
-    calls = [{"name": "check_eligibility", "args": {}, "output": out}]
-    assert runner.guard("act", {"eligibility": {"status": "eligible"}}, calls) == "guard_override: hard ineligible"
-    assert runner.guard("act", {"eligibility": {"status": "eligible"}}, [dict(calls[0], output='{"status": "eligible"}')]) is None
+    calls = [{"name": "check_eligibility", "args": {"notice_id": "n1"}, "output": out}]
+    g = {"eligibility": {"status": "eligible"}}
+    assert runner.guard("act", g, calls, "n1") == "guard_override: hard ineligible"
+    assert runner.guard("act", g, [dict(calls[0], output='{"status": "eligible"}')], "n1") is None
+    assert runner.guard("act", g, calls, "n2") is None  # a check on a related notice says nothing about this one
 
 
 def test_session_does_not_mutate_runner_notices_and_duplicate_correction_is_silent():
@@ -201,3 +203,47 @@ def test_error_text_never_carries_the_api_key_and_run_ids_are_unique():
             runner.main(["--only", "evt-06", "--workdir", tmp, "--records-dir", tmp])  # silent event: no key needed
         ids = {json.loads(l)["run_id"] for f in Path(tmp).glob("*.jsonl") for l in f.read_text(encoding="utf-8").splitlines()}
         assert len(ids) == 2, ids
+
+
+V_ACT = {"decision": "act", "reason": "ok", "evidence": []}
+
+
+def test_ineligible_check_on_another_notice_does_not_silence_act():
+    # root cause: guard() matched any check_eligibility call, so looking up a related ineligible notice vetoed a correct act
+    script = [[("check_eligibility", {"notice_id": "ks-176563"})]] + ACT[:4] + [[("Verdict", V_ACT)]]
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, _, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"), make=_scripted(script))
+        assert recs[0]["guard_override"] is None and recs[0]["final_action"] == "act_submitted", recs[0]
+
+
+def test_second_submit_for_same_notice_is_auto_rejected_not_asked():
+    # root cause: nothing stopped the model from submitting the same notice twice in one event (two outbox drafts)
+    asked = []
+    approve = lambda ev, action, d: (asked.append(1), ("approve", None))[1]  # noqa: E731
+    script = ACT[:4] + [[("submit_registration", {"notice_id": "lk-369171", "summary": "again"})]] + [[("Verdict", V_ACT)]]
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, hist, _ = _run(tmp, _ev("evt-01"), approve, make=_scripted(script))
+        assert len(asked) == 1 and len(_outbox(tmp)) == 1, (asked, _outbox(tmp))
+        assert recs[0]["final_action"] == "act_submitted" and recs[0]["approval"][1]["message"] == "이미 제출됨"
+        assert hist["rejected"] == history_mod.load(ROOT / "data" / "history_seed.json")["rejected"]  # not an owner rejection
+
+
+def test_runner_is_the_single_owner_of_corrections_session_reads_its_state():
+    # root cause: runner and session each kept a notice copy and applied corrections separately, so a silenced
+    # correction (c1) reached the runner's copy but never the session's
+    nid = "wv-112285"
+    evs = [{"event_id": "e1", "type": "new", "notice_id": "lk-369171"},
+           {"event_id": "c1", "type": "correction", "notice_id": nid, "changes": {"end": "2026-12-08", "title": "CORRECTED TITLE"}},
+           {"event_id": "c2", "type": "correction", "notice_id": nid, "changes": {"end": "2026-12-28"}}]
+    silent = [[("Verdict", {"decision": "silent", "reason": "x", "evidence": []})]] * 5
+    box = {}
+
+    def mk(p, n, h, ws, ob, t):
+        box["s"] = AgentSession(p, n, h, ws, ob, t, model=ScriptedModel(script=silent))
+        return box["s"]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, _, _ = _run(tmp, evs, runner.auto_approve("y"), make=mk)
+        assert recs[2]["gate"]["verdict"] == "escalate", recs[2]["gate"]
+        assert box["s"].notices[nid]["end"] == "2026-12-28" and box["s"].notices[nid]["title"] == "CORRECTED TITLE"
+        assert "CORRECTED TITLE" in (Path(tmp) / "agent" / "inbox" / "c2.md").read_text(encoding="utf-8")
