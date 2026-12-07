@@ -43,29 +43,57 @@ _SIDO_CANON: dict[str, str] = {
     "수도권": "수도권",
 }
 _SIDO_ALT = "|".join(sorted(_SIDO_CANON.keys(), key=len, reverse=True))
+_SOJAE_SEP = r"(?:\s*(?:[·•ㆍ,/]|및|또는|혹은|와|과)\s*)"
 _SOJAE_RE = re.compile(
-    rf"(?P<locs>(?:{_SIDO_ALT})(?:\s*[·•ㆍ,/]\s*(?:{_SIDO_ALT}))*)\s*소재"
+    rf"(?P<locs>(?:{_SIDO_ALT})(?:{_SOJAE_SEP}(?:{_SIDO_ALT}))*)\s*소재"
 )
-_REGION_LABEL_RE = re.compile(rf"(?<![가-힣])지역\s*[:：]?\s*(?P<loc>{_SIDO_ALT})")
-_REGION_VENUE_PREFIX_RE = re.compile(r"(?:행사|개최|장소|진행|모임|현장)\s*$")
-_REGION_CITIZEN_RE = re.compile(rf"(?P<loc>{_SIDO_ALT})(?:시민|도민|\s*(?:내\s*)?거주)")
+# Structured source field "지역 부산광역시" at line start (venue words excluded).
+_REGION_LABEL_RE = re.compile(
+    rf"^(?:[•▶■○◆□\-*]\s*)?지역\s*[:：]?\s*(?P<loc>{_SIDO_ALT})(?!\s*(?:코엑스|킨텍스|벡스코|컨벤션|전시장|강당|홀))"
+)
+_REGION_CITIZEN_RE = re.compile(
+    rf"(?P<locs>(?:{_SIDO_ALT})(?:{_SOJAE_SEP}(?:{_SIDO_ALT}))*)(?:시민|도민|\s*(?:내\s*)?거주)"
+)
 
-_ELIG_CTX_RE = re.compile(r"자격|대상연령|신청대상|응모대상|지원대상|참가대상|모집대상|대상\s*[:：]|^대상\b|신청|응모|참가|모집|제한")
-_BONUS_RE = re.compile(r"가점|우대|우선")
-_AGE_IGNORE_RE = re.compile(r"보호자|법정대리인|동의|특별상|시상|상금|부문")
+# Only lines with these labels (or the notice `target`) may produce an ineligible verdict.
+_ELIG_LABEL_RE = re.compile(
+    r"^(?:[•▶■○◆□\-*]\s*)?(?:"
+    r"(?:참가|지원|응모|신청)\s*자격(?:\s*(?:요건|기준))?"
+    r"|자격(?:\s*(?:요건|기준))?"
+    r"|(?:참가|지원|응모|신청)\s*대상"
+    r"|대상\s*연령"
+    r"|대상(?!\s*(?:\(|(?:\d+\s*(?:팀|명|인|작|점|건|개|원|만\s*원))|상금|훈격|수상))"
+    r")\s*(?:[:：]|(?=\s|$))"
+)
+# "청년부: 만 19~39세" style track lines count as eligibility lines for age only.
+_TRACK_LABEL_RE = re.compile(r"^(?:[•▶■○◆□\-*]\s*)?[^\n:：/]{1,20}?(?:부|부문|리그|트랙)\s*[:：]")
+_TRACK_ANY_RE = re.compile(r"(?:부|부문|리그|트랙)\s*[:：]")
+_BONUS_PAREN_RE = re.compile(r"\([^)]*(?:가점|우대|우선\s*(?:선발|지원|혜택))(?!\s*없음)[^)]*\)")
+_BONUS_CLAUSE_RE = re.compile(r"(?:가점|우대|우선\s*(?:선발|지원|혜택))(?!\s*없음)")
 
-# Onsite patterns (exclude '비대면' and negated '본선 ... 없이')
+# Onsite: only signals on lines about 본선/발표/참석/행사/심사 count; never ineligible.
 _ONSITE_RE = re.compile(r"오프라인|현장|(?<!비)대면|본선[^\n.]*?(?:참석|진행)")
+_ONSITE_CTX_RE = re.compile(r"본선|발표|참석|행사|심사|면접|평가")
+_ONSITE_OPTIONAL_RE = re.compile(r"선택|자율|희망자|불참")
 _ONSITE_NEG_RE = re.compile(r"본선\s*(?:발표\s*)?없이")
 _PRELIM_ONLINE_RE = re.compile(r"온라인\s*(?:예선|개발|심사|접수|진행)|서면\s*(?:심사|평가)")
 _PRESENTATION_RE = re.compile(r"(?:2차|최종)\s*발표\s*(?:평가|심사)")
 
-# Fee patterns beyond vendor rules.FEE (rent/maintenance/usage fees)
+# Fee patterns beyond vendor rules.FEE (rent/maintenance/usage/self-pay fees)
 _EXTRA_FEE_RE = re.compile(
-    r"(?:입주\s*비용|임대료|일반\s*관리비|관리비|사용료|참가비|등록비|수강료)\s*[:：]?\s*[^\n]*?\d[\d,]*(?:\s*만)?\s*원"
+    r"(?:입주\s*비용|임대료|일반\s*관리비|관리비|사용료|참가비|등록비|수강료|숙박비|식비|재료비|교재비|보증금|예치금)\s*[:：]?\s*[^\n]*?\d[\d,]*(?:\s*만)?\s*원"
     r"|월\s*\d[\d,]*\s*만?\s*원\s*/\s*인당"
 )
-_FEE_FREE_WORDS_RE = re.compile(r"무료|없음|지원|환급|면제")
+_SELF_PAY_FEE_RE = re.compile(
+    r"\d[\d,]*(?:\s*만)?\s*원[^\n/]{0,25}(?:본인|개인|참가자|팀)\s*부담"
+    r"|(?:본인|개인|참가자|팀)\s*부담[^\n/]{0,25}\d[\d,]*(?:\s*만)?\s*원"
+    r"|\d[\d,]*(?:\s*만)?\s*원[^\n/]{0,15}자부담"
+)
+# Refund only on a condition (완주 시 환급) is still a fee up front.
+_CONDITIONAL_REFUND_RE = re.compile(r"(?:완주|수상|수료|이수|합격|참여|참가|출석|제출|통과|기준)[^\n]{0,10}시\s*환급")
+_AMOUNT_RE = re.compile(r"\d[\d,]*(?:\s*만)?\s*원")
+_FEE_FREE_WORDS_RE = re.compile(r"무료|없음|지원|면제")
+_FEE_SEG_SPLIT_RE = re.compile(r"\s+/\s+|[;|]")
 
 
 def _iter_sources_with_kind(notice: dict) -> list[tuple[int, str, str]]:
@@ -107,17 +135,27 @@ def _region_matches(required_token: str, profile_region: str) -> bool:
     return req == prof
 
 
-def _is_elig_sojae(text: str, kind: str) -> bool:
-    return (kind == "target" or bool(_ELIG_CTX_RE.search(text))) and not _BONUS_RE.search(text)
+def _is_elig_line(text: str, kind: str, tracks: bool = False) -> bool:
+    if kind == "target":
+        return True
+    return kind == "desc" and bool(_ELIG_LABEL_RE.match(text) or (tracks and _TRACK_LABEL_RE.match(text)))
+
+
+def _strip_bonus(text: str) -> str:
+    """Drop bonus/우대 parentheses and comma clauses; keep the rest of the line."""
+    text = _BONUS_PAREN_RE.sub("", text)
+    if _BONUS_CLAUSE_RE.search(text):
+        text = ", ".join(seg for seg in re.split(r"[;,]", text) if not _BONUS_CLAUSE_RE.search(seg))
+    return text
 
 
 def check_region(notice: dict, profile: dict) -> list[dict]:
     """Check region restrictions across title, target, and desc against profile.region."""
     if rules.OPEN_REGION.search(notice.get("target") or ""):
         return []
-    sources = _iter_sources_with_kind(notice)
+    sources = [(ln, txt, kind, _is_elig_line(txt, kind)) for ln, txt, kind in _iter_sources_with_kind(notice)]
     full_text = f"{notice.get('title') or ''} {notice.get('target') or ''} {notice.get('desc') or ''}"
-    has_elig_sojae = any(_is_elig_sojae(text, kind) and _SOJAE_RE.search(text) for _, text, kind in sources)
+    has_elig_sojae = any(elig and _SOJAE_RE.search(_strip_bonus(text)) for _, text, _, elig in sources)
     if rules.NATIONAL.search(full_text) and not has_elig_sojae:
         return []
 
@@ -125,17 +163,20 @@ def check_region(notice: dict, profile: dict) -> list[dict]:
     matched_tokens: list[tuple[int, str, str]] = []  # (line_no, quote, region_token)
     unclear_hits: list[tuple[int, str]] = []
 
-    for line_no, text, kind in sources:
-        if _is_elig_sojae(text, kind):
-            for m in _SOJAE_RE.finditer(text):
-                for loc in re.findall(_SIDO_ALT, m.group("locs")):
-                    matched_tokens.append((line_no, text, loc))
-        for m in _REGION_LABEL_RE.finditer(text):
-            if not _REGION_VENUE_PREFIX_RE.search(text[:m.start()]):
+    for line_no, text, kind, elig in sources:
+        if kind == "desc":
+            for m in _REGION_LABEL_RE.finditer(text):
                 matched_tokens.append((line_no, text, m.group("loc")))
-        for m in _REGION_CITIZEN_RE.finditer(text):
-            matched_tokens.append((line_no, text, m.group("loc")))
-        for m in rules.REGION.finditer(text):
+        if not elig:
+            continue
+        ctext = _strip_bonus(text)
+        for m in _SOJAE_RE.finditer(ctext):
+            for loc in re.findall(_SIDO_ALT, m.group("locs")):
+                matched_tokens.append((line_no, text, loc))
+        for m in _REGION_CITIZEN_RE.finditer(ctext):
+            for loc in re.findall(_SIDO_ALT, m.group("locs")):
+                matched_tokens.append((line_no, text, loc))
+        for m in rules.REGION.finditer(ctext):
             tok = m.group(0)
             if "소재" in tok:
                 continue
@@ -143,7 +184,7 @@ def check_region(notice: dict, profile: dict) -> list[dict]:
             if canon in _SIDO_CANON.values():
                 matched_tokens.append((line_no, text, tok))
             else:
-                earlier = re.findall(_SIDO_ALT, text[:m.start()])
+                earlier = re.findall(_SIDO_ALT, ctext[:m.start()])
                 if earlier:
                     matched_tokens.append((line_no, text, earlier[-1]))
                 else:
@@ -216,30 +257,39 @@ def _check_age(notice: dict, profile: dict, ref_year: int) -> list[dict]:
     if age is None:
         return []
 
-    explicit_hits: list[tuple[int, str, bool]] = []
+    # (line_no, quote, passed, one_sided): one-sided bounds on separate lines are AND-ed,
+    # two-sided ranges and 부문-labeled lines are alternative tracks (any may pass).
+    hits: list[tuple[int, str, bool, bool]] = []
     for line_no, text, kind in _iter_sources_with_kind(notice):
-        if kind != "target" and _AGE_IGNORE_RE.search(text):
+        if not _is_elig_line(text, kind, tracks=True):
             continue
-        evals = _eval_age_constraints(text, int(age), ref_year)
+        ctext = _strip_bonus(text)
+        evals = _eval_age_constraints(ctext, int(age), ref_year)
         if evals:
-            # Multiple ranges/tracks on one line (e.g., 청년부/성인부) pass if any track passes.
-            explicit_hits.append((line_no, text, any(evals)))
+            one_sided = not (_AGE_RANGE_RE.search(ctext) or _BIRTH_RANGE_RE.search(ctext) or _TRACK_ANY_RE.search(ctext))
+            hits.append((line_no, text, any(evals), one_sided))
 
-    if explicit_hits:
-        failing = [h for h in explicit_hits if not h[2]]
+    if hits:
+        failing = [h for h in hits if h[3] and not h[2]]
+        tracks = [h for h in hits if not h[3]]
+        if not failing and tracks and not any(h[2] for h in tracks):
+            failing = [tracks[0]]
         if failing:
-            line_no, quote, _ = failing[0]
             return [{
                 "rule": "age",
-                "line_no": line_no,
-                "quote": quote,
+                "line_no": failing[0][0],
+                "quote": failing[0][1],
                 "verdict": "ineligible",
                 "reason": "age_mismatch",
             }]
         return []
 
+    # Age numbers only on non-eligibility lines (e.g. 부문 tables): leave to the agent, not a youth guess.
+    if any(_eval_age_constraints(_strip_bonus(t), int(age), ref_year) for _, t in _iter_sources(notice)):
+        return []
+
     # No explicit age numbers anywhere; "청년" in target/desc is ambiguous.
-    youth_lines = [(line_no, text) for line_no, text in _iter_sources(notice) if line_no > 0 and "청년" in text]
+    youth_lines = [(ln, t) for ln, t in _iter_sources(notice) if ln > 0 and "청년" in _strip_bonus(t)]
     if youth_lines:
         elig_kw = re.compile(r"자격|대상|모집|참가|응모|제한")
         best = next((lt for lt in youth_lines if elig_kw.search(lt[1])), youth_lines[0])
@@ -250,7 +300,7 @@ def _check_age(notice: dict, profile: dict, ref_year: int) -> list[dict]:
             "verdict": "unclear",
             "reason": "age_unclear",
         }]
-    if "청년" in (notice.get("target") or ""):
+    if "청년" in _strip_bonus(notice.get("target") or ""):
         return [{
             "rule": "age",
             "line_no": 0,
@@ -289,23 +339,16 @@ def _check_onsite(notice: dict, profile: dict) -> list[dict]:
     sources = _iter_sources(notice)
     has_prelim = any(_PRELIM_ONLINE_RE.search(text) for _, text in sources)
 
-    onsite_hit: tuple[int, str] | None = None
     for line_no, text in sources:
         cleaned = _ONSITE_NEG_RE.sub("", text)
-        if _ONSITE_RE.search(cleaned):
-            onsite_hit = (line_no, text)
-            break
-
-    if onsite_hit:
-        verdict = "unclear" if has_prelim else "ineligible"
-        reason = "onsite_unclear" if has_prelim else "onsite_required"
-        return [{
-            "rule": "onsite",
-            "line_no": onsite_hit[0],
-            "quote": onsite_hit[1],
-            "verdict": verdict,
-            "reason": reason,
-        }]
+        if _ONSITE_RE.search(cleaned) and _ONSITE_CTX_RE.search(cleaned) and not _ONSITE_OPTIONAL_RE.search(cleaned):
+            return [{
+                "rule": "onsite",
+                "line_no": line_no,
+                "quote": text,
+                "verdict": "unclear",
+                "reason": "onsite_unclear",
+            }]
 
     if has_prelim:
         for line_no, text in sources:
@@ -323,13 +366,18 @@ def _check_onsite(notice: dict, profile: dict) -> list[dict]:
 def _check_fee(notice: dict) -> list[dict]:
     fee_line: tuple[int, str] | None = None
     for line_no, text in _iter_sources(notice):
-        if rules.FEE_FREE.search(text) or rules.FEE_OPEN_FREE.search(text):
-            continue
-        if rules.FEE.search(text) and not _FEE_FREE_WORDS_RE.search(text):
-            fee_line = (line_no, text)
-            break
-        if _EXTRA_FEE_RE.search(text) and not _FEE_FREE_WORDS_RE.search(text):
-            fee_line = (line_no, text)
+        for seg in _FEE_SEG_SPLIT_RE.split(text):
+            if rules.FEE_FREE.search(seg) or rules.FEE_OPEN_FREE.search(seg):
+                continue
+            if _CONDITIONAL_REFUND_RE.search(seg) and _AMOUNT_RE.search(seg):
+                fee_line = (line_no, text)
+            elif not _FEE_FREE_WORDS_RE.search(seg) and (
+                rules.FEE.search(seg) or _EXTRA_FEE_RE.search(seg) or _SELF_PAY_FEE_RE.search(seg)
+            ):
+                fee_line = (line_no, text)
+            if fee_line:
+                break
+        if fee_line:
             break
 
     if fee_line or rules._fee(notice):

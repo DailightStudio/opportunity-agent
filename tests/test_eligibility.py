@@ -28,11 +28,11 @@ def test_age_patterns_and_profile_flip():
     prof_b = _load_profile("profile_b")   # age 28
 
     cases = [
-        ("만 19~34세 청년 창업", "L1: 만 19~34세 청년 창업"),
-        ("19세 이상 34세 이하", "L1: 19세 이상 34세 이하"),
-        ("만 34세 이하 지원", "L1: 만 34세 이하 지원"),
-        ("만 35세 미만 지원", "L1: 만 35세 미만 지원"),
-        ("1992년 이후 출생자", "L1: 1992년 이후 출생자"),
+        ("만 19~34세 청년 창업", "L1: 참가자격: 만 19~34세 청년 창업"),
+        ("19세 이상 34세 이하", "L1: 참가자격: 19세 이상 34세 이하"),
+        ("만 34세 이하 지원", "L1: 참가자격: 만 34세 이하 지원"),
+        ("만 35세 미만 지원", "L1: 참가자격: 만 35세 미만 지원"),
+        ("1992년 이후 출생자", "L1: 참가자격: 1992년 이후 출생자"),
     ]
     for title, desc in cases:
         notice = {"id": "age-cap", "title": title, "target": "", "desc": desc}
@@ -89,9 +89,9 @@ def test_student_onsite_and_fee_checks():
     assert res_stu["status"] == "ineligible"
     assert any(f["rule"] == "student" and f["verdict"] == "ineligible" for f in res_stu["findings"])
 
-    # Standalone onsite -> ineligible when onsite_ok=False, eligible when onsite_ok=True
+    # Onsite never ineligible: unclear when onsite_ok=False, eligible when onsite_ok=True
     n_onsite = {"id": "onsite-only", "title": "오프라인 해커톤", "target": "누구나", "desc": "L1: 전 일정 오프라인 현장 참석 필수"}
-    assert eligibility.check(n_onsite, prof_a, today=TODAY)["status"] == "ineligible"
+    assert eligibility.check(n_onsite, prof_a, today=TODAY)["status"] == "unclear"
     assert eligibility.check(n_onsite, prof_b, today=TODAY)["status"] == "eligible"
 
     # Preliminary online + offline final -> unclear for onsite_ok=False
@@ -157,14 +157,14 @@ def test_review_f1_to_f6_repros():
     # F4: 구/군 preceded by 시도 maps to 시도; 구/군 without 시도 returns unclear
     n_f4 = {
         "id": "f4", "title": "청년 지원", "target": "",
-        "desc": "L1: 서울시 강남구 거주 청년 (만 19~39세)",
+        "desc": "L1: 참가자격: 서울시 강남구 거주 청년 (만 19~39세)",
     }
     assert eligibility.check(n_f4, prof_a, today=TODAY)["status"] == "eligible"
     assert eligibility.check(n_f4, prof_b, today=TODAY)["status"] == "ineligible"
 
     n_f4_unclear = {
         "id": "f4-unclear", "title": "청년 지원", "target": "",
-        "desc": "L1: 강남구 거주 청년 (만 19~39세)",
+        "desc": "L1: 참가자격: 강남구 거주 청년 (만 19~39세)",
     }
     res_f4_u = eligibility.check(n_f4_unclear, prof_a, today=TODAY)
     assert res_f4_u["status"] == "unclear"
@@ -173,7 +173,7 @@ def test_review_f1_to_f6_repros():
     # F5: age bounds on separate lines are AND-ed (age 45 fails)
     n_f5 = {
         "id": "f5", "title": "청년 챌린지", "target": "",
-        "desc": "L1: 만 19세 이상\nL2: 만 39세 이하",
+        "desc": "L1: 참가자격: 만 19세 이상\nL2: 대상: 만 39세 이하",
     }
     prof_45 = dict(prof_a, age=45)
     res_f5 = eligibility.check(n_f5, prof_45, today=TODAY)
@@ -195,10 +195,56 @@ def test_review_f1_to_f6_repros():
     assert eligibility.check(n_f6_award, prof_a, today=TODAY)["status"] == "eligible"
 
 
+def test_review_g1_to_g8_repros():
+    prof_a = _load_profile("profile")     # age 35, 서울, onsite_ok=False
+    prof_b = _load_profile("profile_b")   # age 28, 부산, onsite_ok=True
+
+    def n(desc, target=""):
+        return {"id": "g", "title": "AI 공모전", "target": target, "desc": desc}
+
+    # G1: 부문 lines are alternatives, not AND-ed
+    n_g1 = n("L1: 청년부: 만 19~39세\nL2: 일반부: 만 40세 이상")
+    for age in (35, 45):
+        assert eligibility.check(n_g1, dict(prof_a, age=age), today=TODAY)["status"] == "eligible"
+    assert eligibility.check(n_g1, dict(prof_a, age=15), today=TODAY)["status"] == "ineligible"
+
+    # G2: age outside eligibility lines is ignored; a lone 부문 line still judges
+    n_g2 = n("L1: 참가자격: 누구나\nL2: 만 14세 미만은 학부모 확인서 제출")
+    assert eligibility.check(n_g2, prof_a, today=TODAY)["status"] == "eligible"
+    n_g2b = n("L1: 청년 부문: 만 19~39세")
+    assert eligibility.check(n_g2b, dict(prof_a, age=45), today=TODAY)["status"] in ("ineligible", "unclear")
+
+    # G3: 신청/제출처 location is not an eligibility line
+    n_g3 = n("L1: 전국 누구나 참가 가능\nL2: 신청서 제출처: 서울 소재 OO센터 방문 또는 이메일")
+    assert eligibility.check(n_g3, prof_b, today=TODAY)["status"] == "eligible"
+
+    # G4: 및/또는 separators in 소재 lists
+    for loc in ("부산, 울산 및 경남", "부산 또는 울산"):
+        n_g4 = n(f"L1: 참가자격: {loc} 소재 기업")
+        assert eligibility.check(n_g4, prof_b, today=TODAY)["status"] == "eligible"
+        assert eligibility.check(n_g4, prof_a, today=TODAY)["status"] == "ineligible"
+
+    # G5: onsite words in unrelated lines or optional ceremonies never block
+    n_g5 = n("L1: 제조 현장 문제를 AI로 해결\nL2: 오프라인 매장 데이터 활용\nL3: 시상식은 오프라인 개최, 참석은 선택")
+    assert eligibility.check(n_g5, prof_a, today=TODAY)["status"] == "eligible"
+
+    # G6/G7: conditional refund and self-paid costs are still fees (hold, never ineligible)
+    for desc in ("L1: 참가비 2만원 (완주 시 환급)", "L1: 참가비 무료 / 숙박비 1인 5만원 본인 부담"):
+        res = eligibility.check(n(desc), prof_b, today=TODAY)
+        assert res["status"] == "unclear" and [f["rule"] for f in res["findings"]] == ["fee"]
+
+    # G8: 우선 선발 없음 is not a bonus clause; 청년기업 가점 is not an age signal
+    n_g8 = n("L1: 참가자격: 서울 소재 기업 (우선 선발 없음)")
+    assert eligibility.check(n_g8, prof_b, today=TODAY)["status"] == "ineligible"
+    res = eligibility.check(n("L1: 참가자격: 누구나\nL2: 청년기업 가점"), prof_b, today=TODAY)
+    assert res["status"] == "eligible"
+
+
 if __name__ == "__main__":
     test_age_patterns_and_profile_flip()
     test_age_unclear_youth_without_numbers()
     test_region_checks()
     test_student_onsite_and_fee_checks()
     test_review_f1_to_f6_repros()
+    test_review_g1_to_g8_repros()
     print("test_eligibility: all passed")
