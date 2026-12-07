@@ -108,6 +108,20 @@ def test_lookup_history_tool():
         assert json.loads(s._submit_registration()("nope", "x"))["error"]
 
 
+def test_repeated_read_call_gets_a_decide_now_nudge():
+    """Live run: the model called check_eligibility 30+ times until GraphRecursionError. A repeat now says so."""
+    with tempfile.TemporaryDirectory() as tmp:
+        s = _session([], tmp)
+        chk = s._check_eligibility()
+        first, again = json.loads(chk(NID)), json.loads(chk(NID))
+        assert "repeat" not in first and again["repeat"] is True and again["result"] == first and "Verdict" in again["note"]
+        s._calls = {}  # start() resets per event
+        assert "repeat" not in json.loads(chk(NID))
+        lk = s._lookup_history()
+        assert "repeat" not in json.loads(lk(NID)) and json.loads(lk(NID))["repeat"] is True
+        assert "repeat" not in json.loads(lk("other"))
+
+
 def test_two_parallel_submits_get_one_decision_each():
     two = [ACT[0], ACT[1], ACT[2],
            [("submit_registration", {"notice_id": NID, "summary": "a"}), ("submit_registration", {"notice_id": NID, "summary": "b"})],
