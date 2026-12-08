@@ -136,6 +136,7 @@ def test_looping_attempt_is_aborted_and_retried_once():
         assert len({t for t in s.threads.values()}) == 1 and s._n == 2
         first_msgs = [m.content for m in s.model.seen]
         assert "끊겼다" not in first_msgs[0] and "끊겼다" in first_msgs[3], "the retry gets a different input than the attempt that looped"
+        assert '"status"' in first_msgs[3] and first_msgs[3].count("check_eligibility") == 1, "the retry carries the one real result, not the repeats"
     with tempfile.TemporaryDirectory() as tmp:
         s = _session([chk] * 6, tmp)  # loops again on the retry -> raises
         try:

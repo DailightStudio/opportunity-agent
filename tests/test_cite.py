@@ -65,6 +65,13 @@ def test_number_match_ignores_commas_spaces_and_checks_units():
     assert cite.validate("정원 80명 [L9]", {9: "참가비 80%"}, [{"line": 9, "quote": "참가비 80%"}]), "same digits with another unit are not the same figure"
     assert cite.validate("8명 [L9]", {9: "참가비 180명"}, [{"line": 9, "quote": "참가비 180명"}]), "a number inside a longer number is not a match"
     assert cite.validate("1. 접수 [L9]", {9: "접수"}, [{"line": 9, "quote": "접수"}]) == []  # list marker is not a figure
+    dotted = {3: "일시: 2026.12.07(월) 20:00 ~ 12.21(월) 20:00 제출 마감"}  # live run: "12월 21일 20시" was rejected against "12.21" read as a decimal
+    ev3 = [{"line": 3, "quote": "제출 마감"}]
+    assert cite.validate("제출 마감은 12월 21일 20시입니다. [L3]", dotted, ev3) == []
+    assert cite.validate("제출 마감은 12월 22일 20시입니다. [L3]", dotted, ev3), "a day that is not in the line is still a violation"
+    ymd = {4: "접수: ~2026.12.20 (game.saaskr.com 에 게임을 공개하면 자동 후보, 참가비 없음)"}  # 3-part date: the day was lost to the decimal rule
+    assert cite.validate("접수 마감은 2026년 12월 20일입니다. [L4]", ymd, [{"line": 4, "quote": "접수: ~2026.12.20"}]) == []
+    assert cite.validate("접수 마감은 2026년 12월 21일입니다. [L4]", ymd, [{"line": 4, "quote": "접수: ~2026.12.20"}])
 
 
 def test_uncited_first_line_of_a_paragraph_is_flagged():

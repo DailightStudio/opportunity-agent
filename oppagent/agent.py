@@ -113,8 +113,16 @@ class SerialBackend(FilesystemBackend):
             return self._fix_ics(file_path, super().edit(file_path, *a, **kw))
 
 
-# temperature 0 makes a fresh thread with the same input repeat the same loop (records regeneration: evt-01/03 looped on every retry)
-RETRY_NOTE = "\n(앞선 시도가 같은 조회를 되풀이하다 끊겼다. check_eligibility 와 lookup_history 는 한 번씩만 부르고, 결과가 나오면 act 는 곧바로 write_file 로 draft.md 를 쓰는 데로(제출까지 마친 뒤에만 Verdict), hold·silent 는 곧바로 Verdict 로 간다.)"
+# temperature 0 makes a fresh thread with the same input repeat the same loop (records regeneration: evt-01/03 looped on every retry),
+# so the retry carries the read results the aborted attempt already got and says not to fetch them again.
+def retry_note(calls: list[dict]) -> str:
+    got = {}
+    for c in calls:
+        if c["name"] in ("check_eligibility", "lookup_history") and '"repeat": true' not in c["output"] and not c["output"].startswith("ERROR"):
+            got.setdefault((c["name"], json.dumps(c["args"], ensure_ascii=False)), c["output"])
+    have = "\n".join(f"- {n} {a}: {o}" for (n, a), o in got.items())
+    return ("\n(앞선 시도가 같은 조회를 되풀이하다 끊겼다. 아래는 이미 받은 조회 결과다. 같은 조회를 다시 부르지 말고 이 결과로 곧바로 결정한다: "
+            "act 는 write_file 로 draft.md 를 쓰는 데로, hold·silent 는 Verdict 로.)\n" + have)
 
 
 class LoopDetected(RuntimeError):
@@ -272,7 +280,7 @@ class AgentSession:
                 h.tool_calls = failed.tool_calls + [{"name": "_loop_retry", "args": {}, "output": "aborted a looping attempt"}]
                 h.usage = dict(failed.usage)
             try:
-                return self._run(eid, {"messages": [HumanMessage(msg + (RETRY_NOTE if failed else ""))]})
+                return self._run(eid, {"messages": [HumanMessage(msg + (retry_note(failed.tool_calls) if failed else ""))]})
             except (LoopDetected, GraphRecursionError):
                 if attempt == 2:
                     raise

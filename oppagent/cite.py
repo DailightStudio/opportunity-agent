@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FILES = ("draft.md", "checklist.md")
 REMIND = "[알림일]"
 _CITE = re.compile(r"\[L(\d+)\]")
-# measurement units must match the notice's unit too (80% vs 80명); a bare number or a date unit (일/월/년) matches the number alone
+# measurement units must match the notice's unit too (80% vs 80명); a bare number or a date unit (일/월/년) matches the number alone,
+# and a dotted bare number (2026.12.07, 12.21) matches when every part is in the cited lines
 _NUM = re.compile(r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)\s*(%|만\s?원|억\s?원|원|명|배|시간|개월|분)?")
 _LEAD = re.compile(r"^\s*(?:[-*+]\s*)?(?:\[[ xX]\]\s*)?(?:\d+[.)]\s+)?")  # bullet, checkbox, "1. " are not numbers in the text
 _LINE = re.compile(r"^L(\d+):\s*(.*)$")
@@ -82,9 +83,12 @@ def validate(draft: str, lines: dict[int, str], evidence: list[dict] | None = No
         if not ids:
             problems.append(f"uncited line: {s[:40]!r}")
             continue
-        have = _numbers(" ".join(lines.get(n, "") for n in ids))
+        src = " ".join(lines.get(n, "") for n in ids)
+        have = _numbers(src)
+        dotted = {re.sub(r"^0+(?=\d)", "", part) for seq in re.findall(r"\d+(?:\.\d+)+", src) for part in seq.split(".")}  # "2026.12.20" is a date, not a decimal
+        bare = {h[0] for h in have} | dotted
         for num, unit in _numbers(_LEAD.sub("", _CITE.sub("", s))):
-            if (num, unit) not in have if unit else num not in {h[0] for h in have}:
+            if (num, unit) not in have if unit else not all(part in bare for part in num.split(".")):
                 src = "; ".join(f"L{n}={lines.get(n, '')[:50]!r}" for n in ids)  # show the cited text so the fix can move the number to the right line
                 problems.append(f"number {num}{unit} is not in cited line(s) {src}: {s[:40]!r}")
     return problems
