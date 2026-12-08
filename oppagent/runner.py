@@ -13,7 +13,7 @@ import sys
 import uuid
 from typing import Callable
 
-from oppagent import gate, history as history_mod
+from oppagent import cite, gate, history as history_mod
 from oppagent.trace import write_record
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -105,6 +105,8 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                         break
                     guard_reason = guard("act", g, r["tool_calls"], nid)  # at the interrupt the model has already chosen to act
                     rec["guard_override"] = rec["guard_override"] or guard_reason
+                    # the same check as `python -m oppagent.cite`: a submit whose files break it is sent back with the problems
+                    cite_probs = [] if guard_reason else cite.check_files(agent_dir / "out" / ev["event_id"], notices[nid])
                     new, approved_now = [], False
                     for action in r["interrupt"]:
                         by = "auto"  # the runner's own rejections; only the approve callback can be the owner
@@ -114,6 +116,8 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                             decision, reason = "reject", f"notice_id 는 {nid} 여야 함 (event_id 가 아님)"
                         elif nid in sess.submitted[n0:] or approved_now:  # a notice is submitted once per event
                             decision, reason = "reject", "이미 제출됨"
+                        elif cite_probs:
+                            decision, reason = "reject", "인용 위반: " + "; ".join(cite_probs[:8])
                         else:
                             decision, reason = approve(ev, action, agent_dir / "out" / ev["event_id"])
                             by = getattr(approve, "by", "owner")
@@ -135,6 +139,10 @@ def run_replay(events: list[dict], profile: dict, profile_name: str, notices: di
                     raise RuntimeError("agent did not finish (still interrupted or no verdict)")
                 v = r["verdict"]
                 rec.update(verdict=v, tool_calls=r["tool_calls"], usage=r["usage"], files_written=r["files_written"])
+                if v["decision"] == "act":  # the verdict's evidence is only known now; a violation that survives is recorded, never hidden
+                    probs = cite.check_files(agent_dir / "out" / ev["event_id"], notices[nid], v["evidence"])
+                    if probs:
+                        rec["cite_problems"] = probs
                 if not rec["submitted"]:
                     rec["guard_override"] = rec["guard_override"] or guard(v["decision"], g, r["tool_calls"], nid)
                 if rec["submitted"]:  # an approved submit that ran is the outcome, whatever the model's verdict says

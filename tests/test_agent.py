@@ -26,6 +26,7 @@ class ScriptedModel(BaseChatModel):
     """Replays a fixed list of AIMessages; tool calls are (name, args) pairs."""
     script: list = []
     i: int = 0
+    seen: list = []  # first human message of every model call
 
     @property
     def _llm_type(self) -> str:
@@ -35,6 +36,7 @@ class ScriptedModel(BaseChatModel):
         return self
 
     def _generate(self, messages, stop=None, run_manager=None, **kw):
+        self.seen.append([m for m in messages if m.type == "human"][0])
         step = self.script[self.i]
         self.i += 1
         calls = [{"name": n, "args": a, "id": f"c{self.i}-{k}"} for k, (n, a) in enumerate(step)]
@@ -56,7 +58,8 @@ VERDICT = {"decision": "act", "reason": "ok", "evidence": [{"line": 6, "quote": 
 ACT = [
     [("read_file", {"file_path": "/inbox/evt-01.md"})],
     [("check_eligibility", {"notice_id": NID}), ("lookup_history", {"query": NID})],
-    [("write_file", {"file_path": "/out/evt-01/draft.md", "content": "# d\n대상 제한 없음 [L6]\n"})],
+    [("write_file", {"file_path": "/out/evt-01/draft.md", "content": "# d\n대상 제한 없음 [L6]\n"}),
+     ("write_file", {"file_path": "/out/evt-01/checklist.md", "content": "# c\n- [ ] 대상 제한 없음 [L6]\n"})],
     [("submit_registration", {"notice_id": NID, "summary": "제출"})],
     [("Verdict", VERDICT)],
 ]
@@ -73,7 +76,7 @@ def test_approve_writes_outbox_and_traces():
         assert json.loads((Path(tmp) / "outbox" / f"{NID}.json").read_text(encoding="utf-8"))["notice_id"] == NID
         names = [c["name"] for c in r["tool_calls"]]
         assert "check_eligibility" in names and "lookup_history" in names and "submit_registration" in names
-        assert r["files_written"] == ["out/evt-01/draft.md"]
+        assert r["files_written"] == ["out/evt-01/checklist.md", "out/evt-01/draft.md"]
         elig = json.loads(next(c for c in r["tool_calls"] if c["name"] == "check_eligibility")["output"])
         assert elig["status"] == "eligible"
         assert r["approval"] == [{"type": "approve"}]
@@ -131,6 +134,8 @@ def test_looping_attempt_is_aborted_and_retried_once():
         assert r["verdict"]["decision"] == "silent"
         assert [c["name"] for c in r["tool_calls"]] == ["check_eligibility"] * 3 + ["_loop_retry"]
         assert len({t for t in s.threads.values()}) == 1 and s._n == 2
+        first_msgs = [m.content for m in s.model.seen]
+        assert "끊겼다" not in first_msgs[0] and "끊겼다" in first_msgs[3], "the retry gets a different input than the attempt that looped"
     with tempfile.TemporaryDirectory() as tmp:
         s = _session([chk] * 6, tmp)  # loops again on the retry -> raises
         try:
@@ -286,6 +291,12 @@ def test_prompt_ties_act_verdict_to_submit():
     from oppagent.agent import PROMPT
     assert "결정하고 Verdict 를 낸다" not in PROMPT
     assert "act 면 아래 a~d 를 마친 뒤에만 Verdict" in PROMPT and "act 의 Verdict 는 d(submit_registration 호출) 뒤에만" in PROMPT
+
+def test_prompt_states_one_citation_rule_for_cite_py():
+    # the prompt and cite.py describe the same rule: per-line [L<n>], numbers only from the cited lines, [알림일] for the computed date
+    from oppagent import cite
+    from oppagent.agent import PROMPT
+    assert "줄마다 따로" in PROMPT and "지어내지 않는다" in PROMPT and cite.REMIND in PROMPT and "'인용 위반'" in PROMPT
 
 
 if __name__ == "__main__":

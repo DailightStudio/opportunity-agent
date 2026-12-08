@@ -11,7 +11,7 @@ R=records; W=.scratch/rec; T=$W/out
 rm -rf "$W"; mkdir -p "$W" "$T"
 run() { "$PY" -m oppagent.runner "$@"; }
 # "evt-02:act_rejected evt-03:act_submitted" for the records file, in file order; a record with an `error` key prints as evt-NN:error
-finals() { "$PY" -c "import json,sys; print(' '.join(r['event_id']+':'+('error' if 'error' in r else r['final_action']) for r in map(json.loads, open(sys.argv[1], encoding='utf-8'))))" "$1"; }
+finals() { "$PY" -c "import json,sys; print(' '.join(r['event_id']+':'+('error' if 'error' in r else r['final_action']+(':cite' if 'cite_problems' in r else '')) for r in map(json.loads, open(sys.argv[1], encoding='utf-8'))))" "$1"; }
 # step <run-id> <expected finals> <stdin text> <runner args...>: runs until the expectation holds, else fails the whole script
 step() {
   local id=$1 want=$2 input=$3 got i; shift 3
@@ -27,13 +27,13 @@ step() {
 
 # 01/02 full replay of both profiles (auto-approve y), run in parallel; wait per PID so a failure is not swallowed.
 # The runner exits non-zero when an event errors (e.g. the model loops on a tool), and an act that ends without submit_registration
-# (act_no_submit) is not accepted either; that attempt is discarded and the run repeated.
+# (act_no_submit) or ends with a surviving citation violation (cite_problems) is not accepted either; that attempt is discarded and the run repeated.
 full() {
   local id=$1 prof=$2 dir=$3 i
   for i in $(seq 1 "$TRIES"); do
     rm -f "$T/$id.jsonl"
-    if run --profile "$prof" --auto-approve y --workdir "$dir" --records-dir "$T" --run-id "$id" > "$W/$id.txt" 2>&1        && ! grep -q '"final_action": "act_no_submit"' "$T/$id.jsonl"; then return 0; fi
-    echo "full $id attempt $i/$TRIES failed (runner error, or an act ended without submitting)" >&2
+    if run --profile "$prof" --auto-approve y --workdir "$dir" --records-dir "$T" --run-id "$id" > "$W/$id.txt" 2>&1        && ! grep -qE '"final_action": "act_no_submit"|"cite_problems"' "$T/$id.jsonl"; then return 0; fi
+    echo "full $id attempt $i/$TRIES failed (runner error, an act ended without submitting, or a citation violation survived)" >&2
   done
   return 1
 }
@@ -58,6 +58,9 @@ step 06-correction "evt-03:act_submitted evt-15:act_submitted" "" --only evt-03 
 # SHA256SUMS is built here, inside the temp dir, from an explicit list (never a glob: records/ may hold *.local.jsonl) and a null-safe find
 IDS=(01-owner-full 02-profile_b-full 03-reject 04-reject-replay 05-approve 06-correction)
 (cd "$T" && { printf '%s\0' "${IDS[@]/%/.jsonl}"; find 05-approve-files -type f -print0; } | LC_ALL=C sort -z | LC_ALL=C xargs -0 sha256sum -b > SHA256SUMS && sha256sum -c --quiet SHA256SUMS)
+
+# the committed draft/checklist must pass the same citation check the runner applies at submit time (python -m oppagent.cite)
+"$PY" -m oppagent.cite "$T" || { echo "citation violations in 05 files; records/ left untouched" >&2; exit 1; }
 
 # swap into place only now that everything verified: touch only what this script creates, keep anything else in records/ (e.g. *.local.jsonl)
 mkdir -p "$R"

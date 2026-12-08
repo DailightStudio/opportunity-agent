@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import date, timedelta
+from datetime import date
 import hashlib
 import json
 import os
@@ -46,13 +46,15 @@ PROMPT = """너는 1인 개발자 한 명의 공모전·지원사업 비서다. 
 - check_eligibility 와 lookup_history 는 같은 인자로 두 번 부르지 않는다. 결과가 나왔으면 곧바로 결정한다. hold·silent 면 바로 Verdict 를 내고, act 면 아래 a~d 를 마친 뒤에만 Verdict 를 낸다.
 
 act 일 때만 순서대로
-a. write_file 로 /out/<event_id>/draft.md : 이 공고에 낼 참가 아이디어 요약. 모든 문장 끝에 [L<n>] 을 단다(아이디어 문장은 근거가 된 공고 줄을 인용). 제목 줄만 예외.
-b. write_file 로 /out/<event_id>/checklist.md : 제출 서류와 일정 항목마다 끝에 [L<n>].
+a. write_file 로 /out/<event_id>/draft.md : 이 공고에 낼 참가 아이디어 요약. 본문의 모든 줄 끝에 [L<n>] 을 단다(한 줄에 한 문장, 줄마다 따로 단다. 문단 끝에 한 번만 다는 것은 안 된다). # 제목 줄만 예외.
+   숫자(%·원·명·일·시간 등)는 그 줄이 인용한 공고 줄에 적힌 숫자만 쓴다. 효과·성과 수치(몇 % 단축, 몇 배, 매출 증가)를 지어내지 않는다. 프로필에서 온 숫자('1인' 등)도 인용한 줄에 없으면 숫자 없이 쓴다(예: '혼자 일하는 개발자'). 공고에 없는 사실은 숫자 없는 문장으로 쓴다.
+b. write_file 로 /out/<event_id>/checklist.md : 제출 서류와 일정 항목마다 끝에 [L<n>]. 숫자 규칙은 같다.
+   공고에 없고 계산한 줄은 [L<n>] 대신 [알림일] 을 단다. 공고 파일의 '알림일(마감-3일)' 날짜(YYYY-MM-DD)를 그대로 적은 줄 하나만 해당한다. 그 밖의 줄에는 쓰지 않는다.
 c. write_file 로 /out/<event_id>/event.ics : 공고에 적힌 '알림일' 하루짜리 종일 일정(VEVENT, DTSTART;VALUE=DATE).
-d. submit_registration(notice_id, summary) 를 한 번만 호출한다. 거절되면 다시 부르지 말고 마무리한다(decision 은 act 그대로).
+d. submit_registration(notice_id, summary) 를 호출한다. 거절 사유가 '인용 위반' 이면 사유에 적힌 줄을 draft.md·checklist.md 에서 고쳐 write_file 로 다시 쓰고 submit_registration 을 다시 부른다. 다른 이유로 거절되면 다시 부르지 말고 마무리한다(decision 은 act 그대로).
 
 끝내는 방법은 하나다: 마지막에 반드시 Verdict 를 낸다(Verdict 도구가 있으면 그 도구를 호출하고, 없으면 스키마대로 최종 답을 낸다. 다른 도구를 또 부르는 것은 끝내기가 아니다). act 의 Verdict 는 d(submit_registration 호출) 뒤에만 낸다. 파일을 쓰고 제출을 요청하기 전의 act Verdict 는 끝난 것이 아니다. hold 와 silent 는 파일을 쓰지 않고 정보 조회(check_eligibility, lookup_history)를 마치는 즉시 Verdict 를 낸다. 파일 목록(ls)을 뒤지지 않는다.
-Verdict 의 evidence 에는 draft·checklist 에서 인용한 [L<n>] 줄 전부와 결정 근거 줄을 넣고, quote 는 그 줄에 실제로 있는 문구를 그대로 옮긴다. 근거 없는 사실은 쓰지 않는다."""
+Verdict 의 evidence 에는 draft·checklist 에서 인용한 [L<n>] 줄 전부와 결정 근거 줄을 넣고, quote 는 그 줄에 실제로 있는 문구를 그대로 옮긴다. evidence 는 본문의 L<n> 줄에서만 뽑는다. 머리말의 마감·알림일·정정 공지 줄은 L0 이 아니니 evidence 에 넣지 않는다(그 사실은 reason 에 쓴다). 근거 없는 사실은 쓰지 않는다."""
 
 
 def normalize_ics(text: str, uid: str, today: date | None) -> str:
@@ -111,6 +113,10 @@ class SerialBackend(FilesystemBackend):
             return self._fix_ics(file_path, super().edit(file_path, *a, **kw))
 
 
+# temperature 0 makes a fresh thread with the same input repeat the same loop (records regeneration: evt-01/03 looped on every retry)
+RETRY_NOTE = "\n(앞선 시도가 같은 조회를 되풀이하다 끊겼다. check_eligibility 와 lookup_history 는 한 번씩만 부르고, 결과가 나오면 act 는 곧바로 write_file 로 draft.md 를 쓰는 데로(제출까지 마친 뒤에만 Verdict), hold·silent 는 곧바로 Verdict 로 간다.)"
+
+
 class LoopDetected(RuntimeError):
     """The model called the same read tool again and again instead of deciding."""
 
@@ -151,7 +157,7 @@ def make_model():
 def _inbox_md(event: dict, notice: dict, today: date) -> str:
     lines = cite.notice_lines(notice)
     end = notice.get("end") or ""
-    remind = (date.fromisoformat(end[:10]) - timedelta(days=3)).isoformat() if end else "(마감일 없음)"
+    remind = cite.remind_date(notice) or "(마감일 없음)"
     out = [f"# {notice.get('title')}", "",
            f"- notice_id: {notice['id']}", f"- 주최: {notice.get('organ')}", f"- 마감: {end}",
            f"- 알림일(마감-3일): {remind}", f"- 오늘: {today.isoformat()}", f"- 링크: {notice.get('url')}"]
@@ -198,7 +204,7 @@ class AgentSession:
             return out
         if self._calls[(name, arg)] > MAX_REPEATS:
             raise LoopDetected(f"{name}({arg}) called {self._calls[(name, arg)]} times")
-        return json.dumps({"repeat": True, "note": "같은 호출을 이미 했고 결과는 그대로다. 더 부르지 말고 지금 결정해 Verdict 를 낸다.",
+        return json.dumps({"repeat": True, "note": "같은 호출을 이미 했고 결과는 그대로다. 더 부르지 말고 지금 결정한다: hold·silent 는 바로 Verdict, act 는 write_file 로 draft.md 를 쓰고 submit_registration 까지 한 뒤 Verdict.",
                            "result": json.loads(out)}, ensure_ascii=False)
 
     # tools are closures so the model only sees (query) / (notice_id) / (notice_id, summary)
@@ -266,7 +272,7 @@ class AgentSession:
                 h.tool_calls = failed.tool_calls + [{"name": "_loop_retry", "args": {}, "output": "aborted a looping attempt"}]
                 h.usage = dict(failed.usage)
             try:
-                return self._run(eid, {"messages": [HumanMessage(msg)]})
+                return self._run(eid, {"messages": [HumanMessage(msg + (RETRY_NOTE if failed else ""))]})
             except (LoopDetected, GraphRecursionError):
                 if attempt == 2:
                     raise
@@ -326,11 +332,9 @@ def smoke(notice_ids: list[str], profile_path: Path, workdir: Path) -> int:
         if not any(c["name"] == "check_eligibility" for c in r["tool_calls"]) or v is None:
             bad += 1
         if v and v["decision"] == "act":
-            for name in ("draft.md", "checklist.md"):
-                f = workdir / "workspace" / "out" / ev["event_id"] / name
-                probs = cite.validate(f.read_text(encoding="utf-8"), cite.notice_lines(notices[nid]), v["evidence"])                     if f.exists() else [f"{name} missing"]
-                print(f"  {name} cite problems: {probs or 'none'}")
-                bad += bool(probs)
+            probs = cite.check_files(workdir / "workspace" / "out" / ev["event_id"], notices[nid], v["evidence"])
+            print(f"  cite problems: {probs or 'none'}")
+            bad += bool(probs)
     return 1 if bad else 0
 
 

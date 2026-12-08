@@ -11,7 +11,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from oppagent import history as history_mod  # noqa: E402
+from oppagent import cite, history as history_mod  # noqa: E402
 from oppagent import runner  # noqa: E402
 from oppagent.agent import AgentSession  # noqa: E402
 from test_agent import ACT, ScriptedModel  # noqa: E402
@@ -28,12 +28,18 @@ class StubSession:
 
     def __init__(self):
         self.started, self.resumed, self.submitted = [], [], []
-        self.model = None
+        self.model, self.ws, self.notices = None, None, NOTICES
 
     def start(self, ev):
         self.started.append(ev["event_id"])
         d = LABELS[ev["event_id"]]["profile"]
         self._d, self._nid = d, ev["notice_id"]
+        if d == "act" and self.ws:  # the runner checks the files at the submit interrupt: write valid ones (the title line, cited as L0)
+            out = Path(self.ws) / "out" / ev["event_id"]
+            out.mkdir(parents=True, exist_ok=True)
+            line = cite.notice_lines(self.notices[ev["notice_id"]])[0] + " [L0]\n"
+            for name in cite.FILES:
+                (out / name).write_text("# t\n" + line, encoding="utf-8")
         out = {"event_id": ev["event_id"], "interrupt": None, "verdict": None, "approval": None,
                "tool_calls": [], "usage": {"input_tokens": 1, "output_tokens": 1}, "files_written": []}
         if d == "act":
@@ -54,7 +60,7 @@ def _run(tmp, events, approve, stub=None, keep=False, make=None, profile=PROFILE
     tmp = Path(tmp)
     hist = history_mod.load(tmp / "history.json") if keep else history_mod.load(ROOT / "data" / "history_seed.json")
     stub = stub or StubSession()
-    recs = runner.run_replay(events, profile, name, NOTICES, hist, make or (lambda *a: stub), approve,
+    recs = runner.run_replay(events, profile, name, NOTICES, hist, make or (lambda p, n, h, ws, *a: setattr(stub, "ws", ws) or stub), approve,
                              tmp / "rec.jsonl", tmp, TODAY, "t")
     return recs, hist, stub
 
@@ -120,7 +126,7 @@ def test_auto_approve_writes_outbox_with_real_session():
         r = recs[0]
         assert r["final_action"] == "act_submitted" and r["approval"] == {"type": "approve", "by": "auto"} and hist["applied"][-1] == "lk-369171"
         assert json.loads((Path(tmp) / "outbox" / "lk-369171.json").read_text(encoding="utf-8"))["notice_id"] == "lk-369171"
-        assert r["files_written"] == ["out/evt-01/draft.md"]
+        assert r["files_written"] == ["out/evt-01/checklist.md", "out/evt-01/draft.md"]
         assert {"check_eligibility", "lookup_history", "submit_registration"} <= {c["name"] for c in r["tool_calls"]}
         assert (Path(tmp) / "history.json").exists()
 
@@ -260,3 +266,45 @@ def test_runner_is_the_single_owner_of_corrections_session_reads_its_state():
         assert recs[2]["gate"]["verdict"] == "escalate", recs[2]["gate"]
         assert box["s"].notices[nid]["end"] == "2026-12-28" and box["s"].notices[nid]["title"] == "CORRECTED TITLE"
         assert "CORRECTED TITLE" in (Path(tmp) / "agent" / "inbox" / "c2.md").read_text(encoding="utf-8")
+
+
+# --- fix(cite): the citation check runs at runtime, at the submit interrupt ---
+_D, _C = "/out/evt-01/draft.md", "/out/evt-01/checklist.md"
+_EV6 = {"decision": "act", "reason": "ok", "evidence": [{"line": 6, "quote": "대상 제한 없음"}]}
+_BAD_WRITES = [[("write_file", {"file_path": _D, "content": "# d\n대상 제한 없음 [L6]\n지어낸 80% 단축 [L6]\n"}),
+                ("write_file", {"file_path": _C, "content": "# c\n- [ ] 대상 제한 없음 [L6]\n"})]]
+_SUBMIT = [("submit_registration", {"notice_id": "lk-369171", "summary": "제출"})]
+
+
+def test_submit_with_invented_figure_is_sent_back_then_fixed_and_approved():
+    # root cause: cite.validate ran only in `agent.py --smoke`; neither the runner nor the session called it, so the
+    # committed 05 draft ("80% 단축" tagged [L2], an uncited first line) was approved and recorded as act_submitted
+    fix = [[("edit_file", {"file_path": _D, "old_string": "지어낸 80% 단축", "new_string": "지어낸 문장"})]]
+    script = ACT[:2] + _BAD_WRITES + [_SUBMIT] + fix + [_SUBMIT, [("Verdict", _EV6)]]
+    asked = []
+    approve = lambda ev, action, d: (asked.append(1), ("approve", None))[1]  # noqa: E731
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, hist, _ = _run(tmp, _ev("evt-01"), approve, make=_scripted(script))
+        r = recs[0]
+        assert len(asked) == 1, "the owner is asked only about the fixed files"
+        assert r["final_action"] == "act_submitted" and "cite_problems" not in r, r
+        first, second = r["approval"]
+        assert first["type"] == "reject" and first["by"] == "auto" and "number 80%" in first["message"] and first["message"].startswith("인용 위반")
+        assert second["type"] == "approve" and _outbox(tmp) == ["lk-369171.json"]
+        assert all(x["id"] != "lk-369171" for x in hist["rejected"]), "an auto-reject must not silence the notice"
+
+
+def test_submit_that_keeps_breaking_the_check_is_never_approved():
+    script = ACT[:2] + _BAD_WRITES + [_SUBMIT] * 5
+    asked = []
+    approve = lambda ev, action, d: (asked.append(1), ("approve", None))[1]  # noqa: E731
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, hist, _ = _run(tmp, _ev("evt-01"), approve, make=_scripted(script))
+        assert not asked and _outbox(tmp) == [] and recs[0]["final_action"] == "error" and "lk-369171" not in hist["applied"]
+
+
+def test_surviving_violation_in_the_final_evidence_is_recorded():
+    script = ACT[:4] + [[("Verdict", {**_EV6, "evidence": []})]]  # files are clean, but the verdict backs no cited line
+    with tempfile.TemporaryDirectory() as tmp:
+        recs, _, _ = _run(tmp, _ev("evt-01"), runner.auto_approve("y"), make=_scripted(script))
+        assert any("no evidence quote" in p for p in recs[0]["cite_problems"]), recs[0]
